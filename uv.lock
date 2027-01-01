@@ -178,7 +178,7 @@ wheels = [
 
 [[package]]
 name = "commitizen"
-version = "4.20.1"
+version = "4.21.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argcomplete" },
@@ -194,9 +194,9 @@ dependencies = [
     { name = "termcolor" },
     { name = "tomlkit" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/66/fa/17c417067f178119ebf6325155a0f3ff65e67407e32b375ea08cfa8ca22c/commitizen-4.20.1.tar.gz", hash = "sha256:352833227ae3a34e5f892e94cc9499737b3d0f1ca985353340946fb470ced7bd", size = 74248, upload-time = "2026-11-24T08:11:37.792Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/21/30/308539391f9abe82b527733b9cf7c1893d5e12d0b65f5183bdf6e80f9cfc/commitizen-4.21.2.tar.gz", hash = "sha256:40b84dd62b4bce79a067060f83c91fbe6934f698bc5214774e1faddf4ae6ad0e", size = 74657, upload-time = "2026-12-27T07:51:43.078Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a3/b1/dfceab56ee49447280770be58f427de659432dd12ebd143649ba8aaf5a98/commitizen-4.20.1-py3-none-any.whl", hash = "sha256:47412baf5614445e733a1339573977e057c94327a735dd9bb7b1046937ae0ca9", size = 92498, upload-time = "2026-11-24T08:11:36.485Z" },
+    { url = "https://files.pythonhosted.org/packages/28/b0/3f256bf8dbc15165417539118887d09de945a013a952647578b6406d2bed/commitizen-4.21.2-py3-none-any.whl", hash = "sha256:7deeedde579ec9d8f665b906745cfd50f9818ddbbff2770445abf4cb8c03bcbe", size = 92722, upload-time = "2026-12-27T07:51:41.642Z" },
 ]
 
 [[package]]
