@@ -1,5 +1,18 @@
 # Changelog
 
+## [5.1.0](https://github.com/zifeo/dataconf/compare/v5.0.0...v5.1.0) (2027-01-02)
+
+
+### Features
+
+* list all the mistakes of a config at once ([70a28ba](https://github.com/zifeo/dataconf/commit/70a28ba2ff18ce0217f14fb9a0a676a21524e57e))
+* name the position of a list item in error messages, as in `.servers[2].port` ([70a28ba](https://github.com/zifeo/dataconf/commit/70a28ba2ff18ce0217f14fb9a0a676a21524e57e))
+
+
+### Performance Improvements
+
+* read the fields of each class once per load ([70a28ba](https://github.com/zifeo/dataconf/commit/70a28ba2ff18ce0217f14fb9a0a676a21524e57e))
+
 ## [5.0.0](https://github.com/zifeo/dataconf/compare/v4.0.1...v5.0.0) (2027-01-02)
 
 
