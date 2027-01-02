@@ -109,6 +109,9 @@ class TestCli:
             (["--l-0-0", "5", "--l-0-1", "6", "--l-", "[1]"], {"l": [1]}),
             (["--k--l-0", "5", "--k--l-1", "6", "--k-", "{l: [1]}"], {"k": {"l": [1]}}),
             (["--k-", "{l: [1, 2]}", "--k--l-", "[3]"], {"k": {"l": [3]}}),
+            (["--l--1-", "{a: 1}", "--l-1-", "[1]", "--l-", "[2]"], {"l": [2]}),
+            (["--l-0--b", "1", "--l-0-", "[1]", "--l-", "[2]"], {"l": [2]}),
+            (["--l-0-", "[1]", "--l-", "[{}]", "--l-0--b", "2"], {"l": [{"b": "2"}]}),
         ],
     )
     def test_later_argument_wins(self, argv: list[str], expected: dict) -> None:
@@ -117,9 +120,10 @@ class TestCli:
     def test_replaced_argument_keeps_the_grammar(self) -> None:
         with pytest.raises(ParseException, match="--l-0---a has an empty key"):
             cli_parse(["--l-0---a", "1", "--l-", "[1]"])
-        for name in ("--l-0-b", "--l--b"):
-            with pytest.raises(EnvListFormatException, match=f"{name} gives the key"):
-                cli_parse([name, "1", "--l-", "[1]"])
+        for name in ("--l-0-b", "--l--b", "--l-0-2"):
+            for text in ("[1]", "[]"):
+                with pytest.raises(EnvListFormatException, match=f"{name} gives"):
+                    cli_parse([name, "1", "--l-", text])
 
     def test_dot_in_a_name(self) -> None:
         argv = ["--a.b", "1", "--a", "2"]

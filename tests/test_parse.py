@@ -1690,6 +1690,19 @@ class TestValues:
             dataconf.dict({"v": "gREEN"}, dict[str, Mixed])
         assert dataconf.dict({"high": 1}, dict[Level, int]) == {Level.HIGH: 1}
 
+    def test_enum_whose_lookup_raises_a_key_error(self) -> None:
+        class Coded(Enum):
+            LOW = 1
+
+            @classmethod
+            def _missing_(cls, value: object) -> "Coded":
+                return {"small": cls.LOW}[value]
+
+        assert dataconf.dict({"v": "small"}, dict[str, Coded]) == {"v": Coded.LOW}
+        assert dataconf.dict({"v": "low"}, dict[str, Coded]) == {"v": Coded.LOW}
+        with pytest.raises(TypeConfigException, match=r"\.v.*huge"):
+            dataconf.dict({"v": "huge"}, dict[str, Coded])
+
     def test_enum_number_from_text(self) -> None:
         class Mixed(Enum):
             ONE = 1
