@@ -609,6 +609,7 @@ def _has_index(focus, key) -> bool:
     return key in focus
 
 
+# silcrow:technical
 def __parse(value: any, clazz: type, path: str, strict: bool, ignore_unexpected: bool):
     # § one wk8bykfnm@g9sx4
     clazz = _unwrap_type(clazz)
@@ -634,506 +635,597 @@ def __parse(value: any, clazz: type, path: str, strict: bool, ignore_unexpected:
             # § x1frjcha0@29tk8
             clazz = own
         else:
-            # § x1frjcha0.a@cbmhv
-            kept = copy.deepcopy(value.of)
-            for f, ftype in _constructor_args(own):
-                if f.name in value:
-                    fpath = f"{path}.{f.name}"
-                    item = __parse(
-                        value[f.name], ftype, fpath, strict, ignore_unexpected
-                    )
-                    object.__setattr__(kept, f.name, item)
-            return kept
+            return _copy_instance(value, own, path, strict, ignore_unexpected)
 
     if is_dataclass(clazz):
-        # § one g7fzegeny.a@48wdc
-        if not _is_mapping(value):
-            return __parse_type(value, clazz, path, False)
-        if isabstract(clazz):
-            # § g7fzegeny.b@vjp1b
-            raise TypeConfigException(
-                f"abstract type {clazz} cannot be built at {path_to_str(path)}"
-            )
-
-        fs = {}
-        used_keys = set()
-        constructor_args = list(_constructor_args(clazz))
-        value = _one_spelling(value, [f.name for f, _ in constructor_args], path)
-
-        # § one gvq8v43gc.e@f8knv
-        name = None if _has_type_field(clazz) else value.get("_type")
-        # § one gvq8v43gc.c@enpsm
-        if name not in (None, "") and not _is_named(clazz, name):
-            # § one gvq8v43gc.d@8t16c, n5qb359q3.a@tsdac
-            raise TypeConfigException(
-                f"expected type {clazz} at {path_to_str(path)}, and '_type' names {name!r}"
-            )
-
-        for f, ftype in constructor_args:
-            # § one ky5cfc0qb.d@se46g
-            fpath = f"{path}.{f.name}"
-            # § one dmv805kg4@8bwjm
-            if f.name in value:
-                # § hxnwcjcys@6w0da
-                # § one dmv805kg4.f@g73v3
-                val = value[f.name]
-                used_keys.add(f.name)
-            elif (
-                f._field_type is dataclasses._FIELD_INITVAR and f.default is not MISSING
-            ):
-                # § hje7mp07j.b@mq8j8
-                continue
-            elif f.default_factory is not MISSING or f.default is not MISSING:
-                # § dmv805kg4.a@72mye
-                val = _default_tree(
-                    f.default_factory() if f.default is MISSING else f.default
-                )
-
-            elif isinstance(ftype, (str, ForwardRef)):
-                # Refused below: the type would say whether the field may be absent.
-                val = None
-
-            elif is_optional(ftype):
-                # Optional not found
-                # § dmv805kg4.b@nxmsf
-                fs[f.name] = None
-                continue
-
-            elif is_dataclass(ftype):
-                fs[f.name] = _absent_section((clazz,), f.name, ftype, path)
-                continue
-
-            else:
-                # § dmv805kg4.e@heats
-                raise MalformedConfigException(
-                    f'expected type {clazz} at {path_to_str(path)}, no field "{f.name}" found'
-                )
-
-            # § one ky5cfc0qb@w8vsm
-            fs[f.name] = __parse(val, ftype, fpath, strict, ignore_unexpected)
-
-        # § hy1a8pc0m@cejry
-        unexpected_keys = set(value.keys()) - used_keys
-        unexpected_keys.discard("_type")
-        # § one hy1a8pc0m.a@4krzp
-        if len(unexpected_keys) > 0 and not ignore_unexpected:
-            # § n5qb359q3.d@jyvcy
-            raise UnexpectedKeysException(
-                f'unexpected key(s) "{", ".join(map(str, unexpected_keys))}" detected for type {clazz} at {path_to_str(path)}'
-            )
-        # § end hy1a8pc0m
-
-        # § one g7fzegeny@ybdm2
-        return clazz(**fs)
+        return _parse_dataclass(value, clazz, path, strict, ignore_unexpected)
 
     origin = get_origin(clazz)
     args = get_args(clazz)
 
     if clazz is list or origin is list:
-        # § one c3y22kjv3@dd5jv
-        if len(args) != 1 and _is_collection(value):
-            # § n5qb359q3.f@v24zp
-            raise MissingTypeException(
-                f"expected list with type information at {path_to_str(path)}: List[?]"
-            )
-
-        # § one c3y22kjv3.a@ch03c, rmpjdhqng.b@kxp3e
-        return [
-            __parse(v, args[0], f"{path}[]", strict, ignore_unexpected)
-            for v in _sequence_from(value, path, list)
-        ]
+        return _parse_list(value, args, path, strict, ignore_unexpected)
 
     if clazz is tuple or origin is tuple:
-        # typing.Tuple has the origin and the arguments of tuple[()].
-        # § one c3y22kjv3@5vnza
-        if clazz in (tuple, typing.Tuple) and _is_collection(value):  # noqa: UP006
-            # § n5qb359q3.f@q14cr
-            raise MissingTypeException(
-                f"expected tuple with type information at {path_to_str(path)}: Tuple[?]"
-            )
-
-        seq = _sequence_from(value, path, tuple)
-        # § one ey2zmpjbj.b@bkg12
-        if args == ():
-            if len(seq) != 0:
-                # § n5qb359q3.c@fw4ae
-                raise MalformedConfigException(
-                    f"expected 0 values for tuple at {path_to_str(path)}, got {len(seq)}"
-                )
-            return ()
-
-        has_ellipsis = args[-1] == Ellipsis
-        if has_ellipsis and len(args) != 2:
-            # § n5qb359q3.f@h8y4n
-            raise MissingTypeException(
-                f"expected one type since ellipsis is used at {path_to_str(path)}: Tuple[?, ...]"
-            )
-        # § ey2zmpjbj@q6xrz
-        # § one ey2zmpjbj.a@rk7pv
-        _args = args if not has_ellipsis else [args[0]] * len(seq)
-        if len(seq) != len(_args):
-            # § n5qb359q3.c@qtdpe
-            raise MalformedConfigException(
-                f"expected {len(_args)} values for tuple at {path_to_str(path)}, got {len(seq)}"
-            )
-        # § one c3y22kjv3.a@csf1m
-        return tuple(
-            __parse(v, arg, f"{path}[]", strict, ignore_unexpected)
-            for v, arg in zip(seq, _args)
-        )
+        return _parse_tuple(value, clazz, args, path, strict, ignore_unexpected)
 
     if clazz in _DICT_ORIGINS or origin in _DICT_ORIGINS:
-        # § jx2wqqx3h@j224y
-        # § one jx2wqqx3h.a@18s2r
-        if not _is_mapping(value):
-            if value is None:
-                # § n5qb359q3.c@08r1b
-                raise MalformedConfigException(
-                    f"expected dict at {path_to_str(path)} but received None"
-                )
-            return __parse_type(value, clazz, path, False)
-        # § one c3y22kjv3@rjr73
-        if len(args) != 2:
-            # § n5qb359q3.f@36ah2
-            raise MissingTypeException(
-                f"expected dict with type information at {path_to_str(path)}: Dict[?, ?]"
-            )
-        key_type, parse_candidate = args
-        parsed = {}
-        for k, v in value.items():
-            # A source has text keys alone, so a number is always spelled as text.
-            # § one jx2wqqx3h.b@je7h4
-            key = __parse(
-                k, key_type, f"key {k!r} of {path_to_str(path)}", False, False
-            )
-            if key in parsed:
-                # § one jx2wqqx3h.c@rjnby, n5qb359q3.h@cc656
-                raise ParseException(
-                    f"the key {k!r} equals another key once read as {key_type} at {path_to_str(path)}"
-                )
-            # § one c3y22kjv3.a@hwr82, rmpjdhqng.b@xjn5r
-            parsed[key] = __parse(
-                v,
-                parse_candidate,
-                # § one ky5cfc0qb.d@38kcv
-                f"{path}.{k}",
-                strict,
-                ignore_unexpected,
-            )
-        return parsed
+        return _parse_mapping(value, clazz, args, path, strict, ignore_unexpected)
 
     if is_union(origin):
-        # Optional = Union[T, NoneType]
-        members = _union_members(clazz)
-        has_none = NoneType in members
-        candidates = [m for m in members if m is not NoneType]
-
-        ignore_flags = (False, True) if ignore_unexpected else (False,)
-        # § one q7872nfx3.d@rkkcd
-        for ignore_flag in ignore_flags:
-            failures = []
-            # § one q7872nfx3@4h8fv
-            for parse_candidate in candidates:
-                # § one q7872nfx3.c@pt1ma
-                if (
-                    parse_candidate is bool
-                    and str in members
-                    and isinstance(value, str)
-                ):
-                    continue
-                # § one svmphfmwn.a@3gfcp, jkkcpx44y@w0h9v
-                try:
-                    return __parse(value, parse_candidate, path, strict, ignore_flag)
-                except _REFUSALS as e:
-                    # § q7872nfx3.g@e7chh
-                    failures += [str(e)]
-
-        if has_none and value is None:
-            # § q7872nfx3.b@py0hm
-            return None
-
-        expected = f"expected one of {', '.join(map(str, args))}"
-        wrong_type = f" at {path_to_str(path)}, got {_given_type(value)}"
-        # § q7872nfx3.f@2mx7s
-        reasons = [f for f in failures if not f.endswith(wrong_type)]
-        if reasons and value is not None:
-            listed = "\n- ".join(reasons)
-            # § one n5qb359q3.b@3mr0f
-            raise TypeConfigException(
-                f"{expected} at {path_to_str(path)}, failed members:\n- {listed}"
-            )
-        # § end q7872nfx3.f
-
-        # § one q7872nfx3.e@8cscx
-        raise TypeConfigException(f"{expected}{wrong_type}")
+        return _parse_union(value, clazz, args, path, strict, ignore_unexpected)
 
     if clazz is bool:
-        # § s0phjzxr2.c@cg5p3
+        # § s0phjzxr2.c@8gym3
         parsed = __parse_bool(value)
         if parsed is not None:
             return parsed
         return __parse_type(value, clazz, path, False)
 
     if clazz is int:
-        # § one dz5r8tyx9@6amw9
-        if isinstance(value, bool):
-            return __parse_type(value, clazz, path, False)
-        # § jygrfszgy@mesh7
-        if not strict and isinstance(value, str):
-            # § jygrfszgy.a@pe04b
-            try:
-                value = int(value)
-            except ValueError:
-                pass
-        return __parse_type(value, clazz, path, isinstance(value, int))
+        return _parse_int(value, clazz, path, strict)
 
     if clazz is float:
-        # § one dz5r8tyx9@38rb4
-        if isinstance(value, bool):
-            return __parse_type(value, clazz, path, False)
-        # § jygrfszgy@j9hfq
-        if not strict and isinstance(value, str):
-            # § jygrfszgy.a@hdsvv
-            try:
-                value = float(value)
-            except ValueError:
-                pass
-        # § one fnb49grkm@bnwvs
-        return __parse_type(value, clazz, path, isinstance(value, (float, int)))
+        return _parse_float(value, clazz, path, strict)
 
     if clazz is str:
         return __parse_type(value, clazz, path, isinstance(value, str))
 
-    # § one hbvzby4d3@gq46s
+    # § one hbvzby4d3@5mpwn
     if clazz is Any:
         return _plain(value)
 
     if isclass(clazz) and (issubclass(clazz, Enum) or issubclass(clazz, IntEnum)):
-        if isinstance(value, clazz):
-            return value
-        # § one dz5r8tyx9@s0v3v
-        if isinstance(value, bool) or not isinstance(value, (int, str)):
-            raise TypeConfigException(
-                f"expected str or int at {path_to_str(path)}, got {_given_type(value)}"
-            )
-        # § one bbeczeamd.a@thsf6
-        if isinstance(value, str) and value in clazz.__members__:
-            return clazz[value]
-        # § one bbeczeamd@bm2jw
-        try:
-            return clazz(value)
-        except (KeyError, ValueError):
-            pass
-        named = {}
-        if isinstance(value, str):
-            # § one bbeczeamd.b@st1hk
-            if not strict:
-                number = _listed_number(value, [m.value for m in clazz])
-                if number is not value:
-                    return clazz(number)
-            # § bbeczeamd.c@r4wxx
-            named = {
-                m.name: m
-                for name, m in clazz.__members__.items()
-                if name.casefold() == value.casefold()
-            }
-            if len(named) == 1:
-                return next(iter(named.values()))
-            # § end bbeczeamd.c
-        # § bbeczeamd.d@kbepx
-        several = f", which could be {', '.join(named)}" if named else ""
-        raise TypeConfigException(
-            f"expected type {clazz} at {path_to_str(path)}, got {value!r}{several}"
-        )
+        return _parse_enum(value, clazz, path, strict)
 
     if isclass(clazz) and issubclass(clazz, Path):
-        # § jtrwqnx3s.a@tgksf
+        # § jtrwqnx3s.a@s93p7
         if isinstance(value, (str, Path)):
             return clazz(value)
         return __parse_type(value, clazz, path, False)
 
     if get_origin(clazz) is (Literal):
-        # § b9pzfjy3a@j5ad9
-        if any(v == value and type(v) is type(value) for v in args):
-            return value
-        if not strict and isinstance(value, str):
-            # § b9pzfjy3a.a@j518n
-            listed = _listed_number(value, args)
-            if listed is not value:
-                return listed
-        raise TypeConfigException(
-            f"expected one of {', '.join(map(str, args))} at {path_to_str(path)}, got {value}"
-        )
+        return _parse_literal(value, args, path, strict)
 
     if clazz is time:
-        # § wcxge63vj@5h4ms
-        if isinstance(value, time):
-            return value
-        raw = __parse_type(value, clazz, path, isinstance(value, str))
-        # § one wcxge63vj.a@0r4q1
-        try:
-            # Python reads the day 20000101 as the time 20:00:01.01.
-            # § one wcxge63vj.c@9s1p1
-            if re.match(r"T?\d{7}", raw):
-                raise ValueError(f"{raw!r} has more digits than a time")
-            # § one wcxge63vj.d@cxw1t
-            return time.fromisoformat(raw)
-        except ValueError as e:
-            # § n5qb359q3.g@5fkew
-            raise ParseException(
-                f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
-            )
+        return _parse_time(value, clazz, path)
 
     if clazz is datetime:
-        # § wcxge63vj@akh72
-        if isinstance(value, datetime):
-            return value
-        if isinstance(value, date):
-            # § wcxge63vj.b@xzetr
-            return datetime.combine(value, datetime.min.time())
-        dt = __parse_type(value, clazz, path, isinstance(value, str))
-        # § one wcxge63vj.a@2rb6q
-        try:
-            # § one wcxge63vj.d@n4gph
-            return isoparse(_with_day(dt))
-        except (ValueError, OverflowError) as e:
-            # § n5qb359q3.g@ah0cz
-            raise ParseException(
-                f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
-            )
+        return _parse_datetime(value, clazz, path)
 
     if clazz is date:
-        # § wcxge63vj@f5yvz
-        # § one wcxge63vj.c@ccd4z
-        if isinstance(value, date) and not isinstance(value, datetime):
-            return value
-        dt = __parse_type(value, clazz, path, isinstance(value, str))
-        # § one wcxge63vj.a@hr0kf
-        try:
-            # § one wcxge63vj.c@2a3jh
-            return isoparser().parse_isodate(_with_day(dt))
-        except (ValueError, OverflowError) as e:
-            # § n5qb359q3.g@vxp3a
-            raise ParseException(
-                f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
-            )
+        return _parse_date(value, clazz, path)
 
     if clazz is timedelta:
-        # § gjwywnjqq@1tdqe
-        if isinstance(value, timedelta) and not isinstance(value, relativedelta):
-            return value
-        # § one gjwywnjqq.a@vjsff
+        return _parse_timedelta(value, clazz, path)
+
+    if clazz is bytes:
+        return _parse_bytes(value, clazz, path)
+
+    if clazz is UUID:
+        return _parse_uuid(value, clazz, path)
+
+    if clazz is relativedelta:
+        return _parse_relativedelta(value, clazz, path)
+
+    if not isinstance(clazz, type) or not isclass(clazz):
+        # § bzb4axdr8@j0eth
+        return __parse_type(value, clazz, path, False)
+    return _parse_interface(value, clazz, path, strict, ignore_unexpected)
+
+
+def _copy_instance(
+    value: _Instance, own: type, path: str, strict: bool, ignore_unexpected: bool
+):
+    # § x1frjcha0.a@1ge2d
+    kept = copy.deepcopy(value.of)
+    for f, ftype in _constructor_args(own):
+        if f.name in value:
+            fpath = f"{path}.{f.name}"
+            item = __parse(value[f.name], ftype, fpath, strict, ignore_unexpected)
+            object.__setattr__(kept, f.name, item)
+    return kept
+
+
+def _parse_dataclass(
+    value: Any, clazz: type, path: str, strict: bool, ignore_unexpected: bool
+):
+    # § one g7fzegeny.a@pjq7c
+    if not _is_mapping(value):
+        return __parse_type(value, clazz, path, False)
+    if isabstract(clazz):
+        # § g7fzegeny.b@b22ex
+        raise TypeConfigException(
+            f"abstract type {clazz} cannot be built at {path_to_str(path)}"
+        )
+
+    fs = {}
+    used_keys = set()
+    constructor_args = list(_constructor_args(clazz))
+    value = _one_spelling(value, [f.name for f, _ in constructor_args], path)
+
+    # § one gvq8v43gc.e@14bvg
+    name = None if _has_type_field(clazz) else value.get("_type")
+    # § one gvq8v43gc.c@kfab2
+    if name not in (None, "") and not _is_named(clazz, name):
+        # § one gvq8v43gc.d@vgsgt, n5qb359q3.a@0f1rm
+        raise TypeConfigException(
+            f"expected type {clazz} at {path_to_str(path)}, and '_type' names {name!r}"
+        )
+
+    for f, ftype in constructor_args:
+        # § one ky5cfc0qb.d@98925
+        fpath = f"{path}.{f.name}"
+        # § one dmv805kg4@20fbg
+        if f.name in value:
+            # § hxnwcjcys@t08rt
+            # § one dmv805kg4.f@pafd6
+            val = value[f.name]
+            used_keys.add(f.name)
+        elif f._field_type is dataclasses._FIELD_INITVAR and f.default is not MISSING:
+            # § hje7mp07j.b@tvqp0
+            continue
+        elif f.default_factory is not MISSING or f.default is not MISSING:
+            # § dmv805kg4.a@skftd
+            val = _default_tree(
+                f.default_factory() if f.default is MISSING else f.default
+            )
+
+        elif isinstance(ftype, (str, ForwardRef)):
+            # Refused below: the type would say whether the field may be absent.
+            val = None
+
+        elif is_optional(ftype):
+            # Optional not found
+            # § dmv805kg4.b@fa378
+            fs[f.name] = None
+            continue
+
+        elif is_dataclass(ftype):
+            fs[f.name] = _absent_section((clazz,), f.name, ftype, path)
+            continue
+
+        else:
+            # § dmv805kg4.e@9b83w
+            raise MalformedConfigException(
+                f'expected type {clazz} at {path_to_str(path)}, no field "{f.name}" found'
+            )
+
+        # § one ky5cfc0qb@mw3df
+        fs[f.name] = __parse(val, ftype, fpath, strict, ignore_unexpected)
+
+    # § hy1a8pc0m@qk9cd
+    unexpected_keys = set(value.keys()) - used_keys
+    unexpected_keys.discard("_type")
+    # § one hy1a8pc0m.a@4xqew
+    if len(unexpected_keys) > 0 and not ignore_unexpected:
+        # § n5qb359q3.d@vvq0f
+        raise UnexpectedKeysException(
+            f'unexpected key(s) "{", ".join(map(str, unexpected_keys))}" detected for type {clazz} at {path_to_str(path)}'
+        )
+    # § end hy1a8pc0m
+
+    # § one g7fzegeny@1k92q
+    return clazz(**fs)
+
+
+def _parse_list(
+    value: Any, args: tuple, path: str, strict: bool, ignore_unexpected: bool
+):
+    # § one c3y22kjv3@pbmj9
+    if len(args) != 1 and _is_collection(value):
+        # § n5qb359q3.f@36q4d
+        raise MissingTypeException(
+            f"expected list with type information at {path_to_str(path)}: List[?]"
+        )
+
+    # § one c3y22kjv3.a@55qq9, rmpjdhqng.b@02kbk
+    return [
+        __parse(v, args[0], f"{path}[]", strict, ignore_unexpected)
+        for v in _sequence_from(value, path, list)
+    ]
+
+
+def _parse_tuple(
+    value: Any,
+    clazz: type,
+    args: tuple,
+    path: str,
+    strict: bool,
+    ignore_unexpected: bool,
+):
+    # typing.Tuple has the origin and the arguments of tuple[()].
+    # § one c3y22kjv3@8b83n
+    if clazz in (tuple, typing.Tuple) and _is_collection(value):  # noqa: UP006
+        # § n5qb359q3.f@c1xt1
+        raise MissingTypeException(
+            f"expected tuple with type information at {path_to_str(path)}: Tuple[?]"
+        )
+
+    seq = _sequence_from(value, path, tuple)
+    # § one ey2zmpjbj.b@3xysz
+    if args == ():
+        if len(seq) != 0:
+            # § n5qb359q3.c@6p75k
+            raise MalformedConfigException(
+                f"expected 0 values for tuple at {path_to_str(path)}, got {len(seq)}"
+            )
+        return ()
+
+    has_ellipsis = args[-1] == Ellipsis
+    if has_ellipsis and len(args) != 2:
+        # § n5qb359q3.f@1ybhz
+        raise MissingTypeException(
+            f"expected one type since ellipsis is used at {path_to_str(path)}: Tuple[?, ...]"
+        )
+    # § ey2zmpjbj@a803n
+    # § one ey2zmpjbj.a@crqdv
+    _args = args if not has_ellipsis else [args[0]] * len(seq)
+    if len(seq) != len(_args):
+        # § n5qb359q3.c@e92xb
+        raise MalformedConfigException(
+            f"expected {len(_args)} values for tuple at {path_to_str(path)}, got {len(seq)}"
+        )
+    # § one c3y22kjv3.a@pdb2h
+    return tuple(
+        __parse(v, arg, f"{path}[]", strict, ignore_unexpected)
+        for v, arg in zip(seq, _args)
+    )
+
+
+def _parse_mapping(
+    value: Any,
+    clazz: type,
+    args: tuple,
+    path: str,
+    strict: bool,
+    ignore_unexpected: bool,
+):
+    # § jx2wqqx3h@gk1wn
+    # § one jx2wqqx3h.a@hv48q
+    if not _is_mapping(value):
+        if value is None:
+            # § n5qb359q3.c@rykc5
+            raise MalformedConfigException(
+                f"expected dict at {path_to_str(path)} but received None"
+            )
+        return __parse_type(value, clazz, path, False)
+    # § one c3y22kjv3@qdmg6
+    if len(args) != 2:
+        # § n5qb359q3.f@xtrnm
+        raise MissingTypeException(
+            f"expected dict with type information at {path_to_str(path)}: Dict[?, ?]"
+        )
+    key_type, parse_candidate = args
+    parsed = {}
+    for k, v in value.items():
+        # A source has text keys alone, so a number is always spelled as text.
+        # § one jx2wqqx3h.b@fwvk7
+        key = __parse(k, key_type, f"key {k!r} of {path_to_str(path)}", False, False)
+        if key in parsed:
+            # § one jx2wqqx3h.c@0nm2h, n5qb359q3.h@yhkje
+            raise ParseException(
+                f"the key {k!r} equals another key once read as {key_type} at {path_to_str(path)}"
+            )
+        # § one c3y22kjv3.a@m75bf, rmpjdhqng.b@nqt7n
+        parsed[key] = __parse(
+            v,
+            parse_candidate,
+            # § one ky5cfc0qb.d@xpkbf
+            f"{path}.{k}",
+            strict,
+            ignore_unexpected,
+        )
+    return parsed
+
+
+def _parse_union(
+    value: Any,
+    clazz: type,
+    args: tuple,
+    path: str,
+    strict: bool,
+    ignore_unexpected: bool,
+):
+    # Optional = Union[T, NoneType]
+    members = _union_members(clazz)
+    has_none = NoneType in members
+    candidates = [m for m in members if m is not NoneType]
+
+    ignore_flags = (False, True) if ignore_unexpected else (False,)
+    # § one q7872nfx3.d@5882y
+    for ignore_flag in ignore_flags:
+        failures = []
+        # § one q7872nfx3@whwxb
+        for parse_candidate in candidates:
+            # § one q7872nfx3.c@7zt3n
+            if parse_candidate is bool and str in members and isinstance(value, str):
+                continue
+            # § one svmphfmwn.a@c6t7c, jkkcpx44y@b0k0c
+            try:
+                return __parse(value, parse_candidate, path, strict, ignore_flag)
+            except _REFUSALS as e:
+                # § q7872nfx3.g@wwvx2
+                failures += [str(e)]
+
+    if has_none and value is None:
+        # § q7872nfx3.b@t25tr
+        return None
+
+    expected = f"expected one of {', '.join(map(str, args))}"
+    wrong_type = f" at {path_to_str(path)}, got {_given_type(value)}"
+    # § q7872nfx3.f@n1qbm
+    reasons = [f for f in failures if not f.endswith(wrong_type)]
+    if reasons and value is not None:
+        listed = "\n- ".join(reasons)
+        # § one n5qb359q3.b@skmas
+        raise TypeConfigException(
+            f"{expected} at {path_to_str(path)}, failed members:\n- {listed}"
+        )
+    # § end q7872nfx3.f
+
+    # § one q7872nfx3.e@nt8dk
+    raise TypeConfigException(f"{expected}{wrong_type}")
+
+
+def _parse_int(value: Any, clazz: type, path: str, strict: bool):
+    # § one dz5r8tyx9@pcj57
+    if isinstance(value, bool):
+        return __parse_type(value, clazz, path, False)
+    # § jygrfszgy@3gh8k
+    if not strict and isinstance(value, str):
+        # § jygrfszgy.a@34yxz
         try:
-            # The text form of a relativedelta fails on a number that no float holds.
-            calendar_units = f"expected type {clazz} at {path_to_str(path)}, the duration can not contain years or months, got {value!r}"
-            if isinstance(value, relativedelta):
-                # § one syv390wdh@fp293
-                if value.years or value.months:
-                    # § n5qb359q3.g@tbx67
-                    raise ParseException(calendar_units)
-                return timedelta(
-                    days=value.days,
-                    hours=value.hours,
-                    minutes=value.minutes,
-                    seconds=value.seconds,
-                    microseconds=value.microseconds,
-                )
-            # § one gjwywnjqq.b@cvt35
-            dt = __parse_type(value, clazz, path, isinstance(value, str))
-            duration = parse_duration(dt)
-        except (ValueError, OverflowError) as e:
-            # § n5qb359q3.g@9wna6
+            value = int(value)
+        except ValueError:
+            pass
+    return __parse_type(value, clazz, path, isinstance(value, int))
+
+
+def _parse_float(value: Any, clazz: type, path: str, strict: bool):
+    # § one dz5r8tyx9@pcj57
+    if isinstance(value, bool):
+        return __parse_type(value, clazz, path, False)
+    # § jygrfszgy@9vad4
+    if not strict and isinstance(value, str):
+        # § jygrfszgy.a@326gz
+        try:
+            value = float(value)
+        except ValueError:
+            pass
+    # § one fnb49grkm@g3g87
+    return __parse_type(value, clazz, path, isinstance(value, (float, int)))
+
+
+def _parse_enum(value: Any, clazz: type, path: str, strict: bool):
+    if isinstance(value, clazz):
+        return value
+    # § one dz5r8tyx9@ytyyr
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise TypeConfigException(
+            f"expected str or int at {path_to_str(path)}, got {_given_type(value)}"
+        )
+    # § one bbeczeamd.a@8ctr9
+    if isinstance(value, str) and value in clazz.__members__:
+        return clazz[value]
+    # § one bbeczeamd@0hp5h
+    try:
+        return clazz(value)
+    except (KeyError, ValueError):
+        pass
+    named = {}
+    if isinstance(value, str):
+        # § one bbeczeamd.b@9kj8k
+        if not strict:
+            number = _listed_number(value, [m.value for m in clazz])
+            if number is not value:
+                return clazz(number)
+        # § bbeczeamd.c@vdytw
+        named = {
+            m.name: m
+            for name, m in clazz.__members__.items()
+            if name.casefold() == value.casefold()
+        }
+        if len(named) == 1:
+            return next(iter(named.values()))
+        # § end bbeczeamd.c
+    # § bbeczeamd.d@m7njg
+    several = f", which could be {', '.join(named)}" if named else ""
+    raise TypeConfigException(
+        f"expected type {clazz} at {path_to_str(path)}, got {value!r}{several}"
+    )
+
+
+def _parse_literal(value: Any, args: tuple, path: str, strict: bool):
+    # § b9pzfjy3a@bj2k2
+    if any(v == value and type(v) is type(value) for v in args):
+        return value
+    if not strict and isinstance(value, str):
+        # § b9pzfjy3a.a@cvj3h
+        listed = _listed_number(value, args)
+        if listed is not value:
+            return listed
+    raise TypeConfigException(
+        f"expected one of {', '.join(map(str, args))} at {path_to_str(path)}, got {value}"
+    )
+
+
+def _parse_time(value: Any, clazz: type, path: str):
+    # § wcxge63vj@ddznn
+    if isinstance(value, time):
+        return value
+    raw = __parse_type(value, clazz, path, isinstance(value, str))
+    # § one wcxge63vj.a@8qxke
+    try:
+        # Python reads the day 20000101 as the time 20:00:01.01.
+        # § one wcxge63vj.c@7qxvw
+        if re.match(r"T?\d{7}", raw):
+            raise ValueError(f"{raw!r} has more digits than a time")
+        # § one wcxge63vj.d@r29vg
+        return time.fromisoformat(raw)
+    except ValueError as e:
+        # § n5qb359q3.g@38syr
+        raise ParseException(
+            f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
+        )
+
+
+def _parse_datetime(value: Any, clazz: type, path: str):
+    # § wcxge63vj@en9b7
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, date):
+        # § wcxge63vj.b@sf61x
+        return datetime.combine(value, datetime.min.time())
+    dt = __parse_type(value, clazz, path, isinstance(value, str))
+    # § one wcxge63vj.a@c377f
+    try:
+        # § one wcxge63vj.d@24pw7
+        return isoparse(_with_day(dt))
+    except (ValueError, OverflowError) as e:
+        # § n5qb359q3.g@r9p8s
+        raise ParseException(
+            f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
+        )
+
+
+def _parse_date(value: Any, clazz: type, path: str):
+    # § wcxge63vj@rnbez
+    # § one wcxge63vj.c@e3m26
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    dt = __parse_type(value, clazz, path, isinstance(value, str))
+    # § one wcxge63vj.a@5tqjn
+    try:
+        # § one wcxge63vj.c@mf44t
+        return isoparser().parse_isodate(_with_day(dt))
+    except (ValueError, OverflowError) as e:
+        # § n5qb359q3.g@hgvwd
+        raise ParseException(
+            f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
+        )
+
+
+def _parse_timedelta(value: Any, clazz: type, path: str):
+    # § gjwywnjqq@g1475
+    if isinstance(value, timedelta) and not isinstance(value, relativedelta):
+        return value
+    # § one gjwywnjqq.a@82b68
+    try:
+        # The text form of a relativedelta fails on a number that no float holds.
+        calendar_units = f"expected type {clazz} at {path_to_str(path)}, the duration can not contain years or months, got {value!r}"
+        if isinstance(value, relativedelta):
+            # § one syv390wdh@ncq44
+            if value.years or value.months:
+                # § n5qb359q3.g@jstd4
+                raise ParseException(calendar_units)
+            return timedelta(
+                days=value.days,
+                hours=value.hours,
+                minutes=value.minutes,
+                seconds=value.seconds,
+                microseconds=value.microseconds,
+            )
+        # § one gjwywnjqq.b@fv23f
+        dt = __parse_type(value, clazz, path, isinstance(value, str))
+        duration = parse_duration(dt)
+    except (ValueError, OverflowError) as e:
+        # § n5qb359q3.g@5p5p7
+        raise ParseException(
+            f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
+        )
+    # § one syv390wdh@1zv8d
+    if isinstance(duration, Duration):
+        # § n5qb359q3.g@424e1
+        raise ParseException(calendar_units)
+    return duration
+
+
+def _parse_bytes(value: Any, clazz: type, path: str):
+    # § jtrwqnx3s.c@j2wac
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, str):
+        try:
+            return value.encode()
+        except ValueError as e:
+            # § n5qb359q3.g@4apg8
             raise ParseException(
                 f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
             )
-        # § one syv390wdh@y8jtr
-        if isinstance(duration, Duration):
-            # § n5qb359q3.g@krjpp
-            raise ParseException(calendar_units)
-        return duration
+    return __parse_type(value, clazz, path, False)
 
-    if clazz is bytes:
-        # § jtrwqnx3s.c@mhaa9
-        if isinstance(value, bytes):
-            return value
-        if isinstance(value, str):
-            try:
-                return value.encode()
-            except ValueError as e:
-                # § n5qb359q3.g@gg3gb
-                raise ParseException(
-                    f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
-                )
-        return __parse_type(value, clazz, path, False)
 
-    if clazz is UUID:
-        # § jtrwqnx3s.b@9w9k2
-        if isinstance(value, UUID):
-            return value
-        if isinstance(value, str):
-            try:
-                return UUID(value)
-            except ValueError as e:
-                # § n5qb359q3.g@sftcj
-                raise ParseException(
-                    f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
-                )
-        return __parse_type(value, clazz, path, False)
-
-    if clazz is relativedelta:
-        # § gjwywnjqq@afrxr
-        # § one syv390wdh@9v6bx
-        if isinstance(value, relativedelta):
-            return value
-        if isinstance(value, timedelta):
-            duration = value
-        else:
-            # § one gjwywnjqq.b@zxk7f
-            dt = __parse_type(value, clazz, path, isinstance(value, str))
-            # § one gjwywnjqq.a@fe79f
-            try:
-                duration = parse_duration(dt)
-            except (ValueError, OverflowError) as e:
-                # § n5qb359q3.g@exwy0
-                raise ParseException(
-                    f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
-                )
-        if isinstance(duration, Duration):
-            # § one syv390wdh.a@42wkj
-            if any(n != int(n) for n in (duration.years, duration.months)):
-                # § n5qb359q3.g@6wyjh
-                raise ParseException(
-                    f"expected type {clazz} at {path_to_str(path)}, years and months must be whole numbers, got {value!r}"
-                )
-            extra = duration.tdelta
-            # § one syv390wdh@9ycxb
-            return relativedelta(
-                years=int(duration.years),
-                months=int(duration.months),
-                days=extra.days,
-                seconds=extra.seconds,
-                microseconds=extra.microseconds,
+def _parse_uuid(value: Any, clazz: type, path: str):
+    # § jtrwqnx3s.b@17pyv
+    if isinstance(value, UUID):
+        return value
+    if isinstance(value, str):
+        try:
+            return UUID(value)
+        except ValueError as e:
+            # § n5qb359q3.g@ka7rq
+            raise ParseException(
+                f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
             )
-        return relativedelta(
-            days=duration.days,
-            seconds=duration.seconds,
-            microseconds=duration.microseconds,
-        )
+    return __parse_type(value, clazz, path, False)
 
-    if not isinstance(clazz, type) or not isclass(clazz):
-        # § bzb4axdr8@brt8m
-        return __parse_type(value, clazz, path, False)
-    # § one cw5wwagxy.a@vcegt
+
+def _parse_relativedelta(value: Any, clazz: type, path: str):
+    # § gjwywnjqq@kfqeg
+    # § one syv390wdh@04red
+    if isinstance(value, relativedelta):
+        return value
+    if isinstance(value, timedelta):
+        duration = value
+    else:
+        # § one gjwywnjqq.b@4bghx
+        dt = __parse_type(value, clazz, path, isinstance(value, str))
+        # § one gjwywnjqq.a@npbhq
+        try:
+            duration = parse_duration(dt)
+        except (ValueError, OverflowError) as e:
+            # § n5qb359q3.g@42ch8
+            raise ParseException(
+                f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
+            )
+    if isinstance(duration, Duration):
+        # § one syv390wdh.a@4tqym
+        if any(n != int(n) for n in (duration.years, duration.months)):
+            # § n5qb359q3.g@nx3hq
+            raise ParseException(
+                f"expected type {clazz} at {path_to_str(path)}, years and months must be whole numbers, got {value!r}"
+            )
+        extra = duration.tdelta
+        # § one syv390wdh@rrgs4
+        return relativedelta(
+            years=int(duration.years),
+            months=int(duration.months),
+            days=extra.days,
+            seconds=extra.seconds,
+            microseconds=extra.microseconds,
+        )
+    return relativedelta(
+        days=duration.days,
+        seconds=duration.seconds,
+        microseconds=duration.microseconds,
+    )
+
+
+def _parse_interface(
+    value: Any, clazz: type, path: str, strict: bool, ignore_unexpected: bool
+):
+    # § one cw5wwagxy.a@jxh0r
     if not _is_mapping(value):
         return __parse_type(value, clazz, path, False)
     levels = _dataclass_children(clazz)
     subtype = value.get("_type", None)
-    # § one gvq8v43gc.c@k7rg3
+    # § one gvq8v43gc.c@94ypd
     if subtype is not None and subtype != "":
-        # § gvq8v43gc@1he92
+        # § gvq8v43gc@6p5jv
         levels = [[c for c in level if _is_named(c, subtype)] for level in levels]
         if not any(levels):
-            # § gvq8v43gc.b@mqjmj
+            # § gvq8v43gc.b@zpbqe
             raise TypeConfigException(
                 f"expected type {clazz} at {path_to_str(path)}, no subclass is named {subtype!r}"
             )
@@ -1141,11 +1233,11 @@ def __parse(value: any, clazz: type, path: str, strict: bool, ignore_unexpected:
     ignore_flags = (False, True) if ignore_unexpected else (False,)
     child_failures = {}
     child_successes = []
-    # § one cw5wwagxy.b@cvs19
+    # § one cw5wwagxy.b@c2tvq
     for ignore_flag, level in product(ignore_flags, levels):
-        # § one cw5wwagxy@qbr1z
+        # § one cw5wwagxy@f5eny
         for child_clazz in level:
-            # § one cw5wwagxy.d@vv2je, svmphfmwn.a@frn4s, jkkcpx44y@730db
+            # § one cw5wwagxy.d@jjw55, svmphfmwn.a@bv9jj, jkkcpx44y@6bs8v
             try:
                 child_successes.append(
                     (
@@ -1155,31 +1247,31 @@ def __parse(value: any, clazz: type, path: str, strict: bool, ignore_unexpected:
                 )
             except _REFUSALS as e:
                 child_failures[child_clazz] = e
-        # § one cw5wwagxy.e@ygbkr
+        # § one cw5wwagxy.e@0pj57
         if child_successes:
             break
 
     if len(child_successes) == 1:
-        # § cw5wwagxy@6vd86
+        # § cw5wwagxy@jcsw4
         return child_successes[0][1]
     elif len(child_successes) > 1:
-        # § svmphfmwn@85zcs
+        # § svmphfmwn@523cq
         matching_classes = "\n- ".join(x[0].__name__ for x in child_successes)
-        # § one n5qb359q3.e@jqzmr
+        # § one n5qb359q3.e@znvh5
         raise AmbiguousSubclassException(
             f"""multiple subtypes of {clazz} matched at {path_to_str(path)}, use '_type' to disambiguate:\n- {matching_classes}"""
         )
 
     # no need to check length; false if empty
     if child_failures:
-        # § cw5wwagxy.c@wryng
+        # § cw5wwagxy.c@n6kjk
         failures = "\n- ".join(map(str, child_failures.values()))
-        # § one n5qb359q3.b@f853q
+        # § one n5qb359q3.b@mw6a0
         raise TypeConfigException(
             f"expected type {clazz} at {path_to_str(path)}, failed subclasses:\n- {failures}"
         )
 
-    # § one n5qb359q3@79k7k
+    # § one n5qb359q3@pkwk4
     return __parse_type(value, clazz, path, False)
 
 
@@ -1202,47 +1294,12 @@ def _absent_is_none(f: dataclasses.Field, ftype: Any) -> bool:
 
 
 def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
-    # § zhqjzbth0@pb0hy
+    # § zhqjzbth0@f7j40
     if is_dataclass(value) and not isinstance(value, type):
-        tree = {}
-        name = _type_name(type(value), kinds)
-        # § one hryhec8mm.c@ve3hq
-        if name is not None and not _has_type_field(type(value)):
-            tree["_type"] = name
-        hints = _type_hints(type(value))
-        # § one csmn0mg07@remt0
-        for f in fields(value):
-            if not f.init:
-                continue
-            item = getattr(value, f.name)
-            ftype = hints.get(f.name, f.type)
-            # § one csmn0mg07.b@73bd8
-            if item is None and _absent_is_none(f, ftype):
-                continue
-            tree[f.name] = __generate(item, f"{path}.{f.name}", out, _kinds(ftype))
-        return tree
+        return _generate_dataclass(value, path, out, kinds)
 
     if isinstance(value, dict):
-        tree = {}
-        texts = set()
-        for k, v in value.items():
-            # § one kphmn82k8.f@f5dc4
-            text = _key_text(k, path)
-            if text in texts:
-                # § vrzeva34k.e@cx47y
-                raise ParseException(
-                    f"two keys have the text form {text!r} at {path_to_str(path)}"
-                )
-            if out == "properties" and "." in text:
-                # § vrzeva34k.b@988xp
-                raise ParseException(
-                    f"properties cannot encode dict keys that contain '.', got {text!r} at {path_to_str(path)}"
-                )
-            texts.add(text)
-            # § one kphmn82k8.g@sj73e
-            key = k if out == "yaml" and type(k) in _YAML_KEYS else text
-            tree[key] = __generate(v, f"{path}.{text}", out, _item_kinds(kinds, None))
-        return tree
+        return _generate_mapping(value, path, out, kinds)
 
     if isinstance(value, (list, tuple)):
         return [
@@ -1250,13 +1307,13 @@ def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
             for i, e in enumerate(value)
         ]
 
-    # § kphmn82k8@q7yz8
+    # § kphmn82k8@rpae1
     if isinstance(value, PurePath):
-        # § kphmn82k8.e@kxf89
+        # § kphmn82k8.e@gkzsj
         return str(value)
 
     if isinstance(value, Enum):
-        # § kphmn82k8.c@05zkn
+        # § kphmn82k8.c@v9mf1
         try:
             # silcrow:skip
             by_value = __parse(value.value, type(value), path, True, False) is value
@@ -1264,7 +1321,7 @@ def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
             by_value = False
         return __generate(value.value if by_value else value.name, path, out)
 
-    # § kphmn82k8.a@gsvd0
+    # § kphmn82k8.a@4z1re
     if isinstance(value, datetime):
         return value.isoformat()
 
@@ -1276,11 +1333,11 @@ def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
     # § end kphmn82k8.a
 
     if isinstance(value, bytes):
-        # § kphmn82k8.d@0bgzk
+        # § kphmn82k8.d@nntse
         try:
             return value.decode("utf-8")
         except UnicodeDecodeError as e:
-            # § vrzeva34k.c@mj7rm
+            # § vrzeva34k.c@f08dy
             raise ParseException(
                 f"bytes that are not UTF-8 text at {path_to_str(path)}"
             ) from e
@@ -1289,18 +1346,18 @@ def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
         return _relativedelta_iso(value, path)
 
     if isinstance(value, timedelta):
-        # § kphmn82k8.b@y1fcp
+        # § kphmn82k8.b@c1xeg
         return duration_isoformat(value)
 
     if isinstance(value, UUID):
-        # § kphmn82k8.e@sc96p
+        # § kphmn82k8.e@edxex
         return str(value)
     # § end kphmn82k8
 
     if value is None and out in ("toml", "properties"):
-        # § vrzeva34k.a@whs78
+        # § vrzeva34k.a@r6381
         kind = "list items" if path.endswith("[]") else "dict values"
-        # § one vrzeva34k.j@hj607
+        # § one vrzeva34k.j@zbzkq
         raise ParseException(f"{out} cannot encode null {kind} at {path_to_str(path)}")
 
     if isinstance(value, set) and out == "yaml":
@@ -1308,12 +1365,12 @@ def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
         try:
             safe_dump(value)
         except YAMLError as e:
-            # § vrzeva34k.f@65xpe
+            # § vrzeva34k.f@jwjk2
             raise ParseException(
                 f"YAML cannot hold an item of the set at {path_to_str(path)}: {e}"
             ) from e
 
-    # § one vrzeva34k.f@9c6z9
+    # § one vrzeva34k.f@s8gj4
     if value is None or isinstance(value, (bool, _OWN_TYPES.get(out, bool))):
         return value
 
@@ -1327,8 +1384,51 @@ def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
     if isinstance(value, float):
         return float(value)
 
-    # § one vrzeva34k.f@df5ch
+    # § one vrzeva34k.f@965mg
     raise ParseException(f"cannot dump {type(value)} at {path_to_str(path)}")
+
+
+def _generate_dataclass(value: object, path: str, out: str, kinds: Sequence[Any]):
+    tree = {}
+    name = _type_name(type(value), kinds)
+    # § one hryhec8mm.c@fpq05
+    if name is not None and not _has_type_field(type(value)):
+        tree["_type"] = name
+    hints = _type_hints(type(value))
+    # § one csmn0mg07@714xa
+    for f in fields(value):
+        if not f.init:
+            continue
+        item = getattr(value, f.name)
+        ftype = hints.get(f.name, f.type)
+        # § one csmn0mg07.b@8txh2
+        if item is None and _absent_is_none(f, ftype):
+            continue
+        tree[f.name] = __generate(item, f"{path}.{f.name}", out, _kinds(ftype))
+    return tree
+
+
+def _generate_mapping(value: dict, path: str, out: str, kinds: Sequence[Any]):
+    tree = {}
+    texts = set()
+    for k, v in value.items():
+        # § one kphmn82k8.f@m47jw
+        text = _key_text(k, path)
+        if text in texts:
+            # § vrzeva34k.e@0chja
+            raise ParseException(
+                f"two keys have the text form {text!r} at {path_to_str(path)}"
+            )
+        if out == "properties" and "." in text:
+            # § vrzeva34k.b@3fm3y
+            raise ParseException(
+                f"properties cannot encode dict keys that contain '.', got {text!r} at {path_to_str(path)}"
+            )
+        texts.add(text)
+        # § one kphmn82k8.g@xbzp0
+        key = k if out == "yaml" and type(k) in _YAML_KEYS else text
+        tree[key] = __generate(v, f"{path}.{text}", out, _item_kinds(kinds, None))
+    return tree
 
 
 def _leaves(value: Any, keys: tuple = ()) -> Iterator[tuple[tuple, Any]]:
@@ -1423,6 +1523,135 @@ def _flat_name(name: str) -> str:
     return name[:-1] if name.endswith("__") and name[-3:] != "___" else name
 
 
+def _focus_key(focus, key):
+    # § xpr80p7gs.a@7h96f
+    if isinstance(focus, list):
+        return key
+    return str(key) if isinstance(key, int) else key
+
+
+def _give(givers, focus, key, v, giver):
+    givers[id(focus), key] = giver
+    if isinstance(v, (dict, list)):
+        givers[id(v), None] = giver
+        for k, item in v.items() if isinstance(v, dict) else enumerate(v):
+            _give(givers, v, k, item, giver)
+
+
+def _append(focus, index, v, label):
+    if not isinstance(index, int):
+        # § g9wsj5dx8.h@j2k49
+        raise EnvListFormatException(
+            f"{label} gives the key {index!r} to a list, which takes indexes"
+        )
+    if index != len(focus):
+        # § g9wsj5dx8.g@0k6tn
+        raise EnvListOrderException(
+            f"{label} gives the index {index} to a list that expects {len(focus)}"
+        )
+    focus.append(v)
+
+
+def _put(givers, focus, key, v, giver):
+    rank, label, _ = giver
+    if not _has_index(focus, key):
+        if isinstance(focus, list):
+            _append(focus, key, v, label)
+        else:
+            focus[key] = v
+        _give(givers, focus, key, v, giver)
+    elif _shape(focus[key]) != _shape(v):
+        # § b70k7h571@znark
+        raise ParseException(
+            f"{label} makes {key!r} {_shape(v)}, and it already is {_shape(focus[key])}"
+        )
+    else:
+        prior, prior_label, whole = givers[id(focus), key]
+        if rank == prior or not (whole or isinstance(v, dict)):
+            # § qwqkb130c.b@gxz37
+            raise ParseException(f"{prior_label} and {label} give the same key")
+        if isinstance(v, dict):
+            # § qwqkb130c.c@bsecs
+            for k, item in v.items():
+                _put(givers, focus[key], k, item, giver)
+        elif rank > prior:
+            # § qwqkb130c@00e7p
+            focus[key] = v
+            _give(givers, focus, key, v, giver)
+
+
+def _set_lens(givers, p, focus, v, giver):
+    rank, label, _ = giver
+    opener = (rank, label, False)
+    key = _focus_key(focus, p[0])
+    after = p[1] if len(p) > 1 else None
+
+    # A word right after an index is a mistake, which the list refuses below.
+    word = isinstance(after, str) and after != ""
+    if isinstance(focus, list) and isinstance(key, int) and not word:
+        # § qwqkb130c.e@34se3
+        list_rank, _, whole = givers[id(focus), None]
+        if whole and list_rank > rank:
+            return
+
+    # list (only if the focus/value is already a list or if it starts with element 0)
+    # § one g9wsj5dx8.b@hbfnf
+    parent_is_list = _has_index(focus, key) and isinstance(focus[key], list)
+    # § one g9wsj5dx8.c@6mfv4
+    is_index = isinstance(after, int) and (after == 0 or parent_is_list)
+
+    # compose path
+    if after and not is_index:
+        # § one xpr80p7gs@dr8sa
+        return _set_lens(givers, [f"{p[0]}_{after}", *p[2:]], focus, v, giver)
+
+    # value
+    if after is None:
+        _put(givers, focus, key, v, giver)
+        return
+
+    # dict
+    if after == "":
+        # § xpr80p7gs@400tf
+        # []{x} and {}{x}
+        if not _has_index(focus, key):
+            # § g9wsj5dx8.e@dz3xs
+            _put(givers, focus, key, {}, opener)
+        elif not isinstance(focus[key], (dict, list)):
+            # § b70k7h571@xvckz
+            raise ParseException(
+                f"{label} cannot nest under {key!r}, which is {_shape(focus[key])}"
+            )
+        return _set_lens(givers, p[2:], focus[key], v, giver)
+
+    # [][x] and {}[x]
+    # § one g9wsj5dx8.a@x2e6s
+    if not _has_index(focus, key):
+        # § g9wsj5dx8.e@h74jd
+        _put(givers, focus, key, [], opener)
+    elif not parent_is_list:
+        # § b70k7h571@ww9ba
+        raise ParseException(
+            f"{label} cannot nest under {key!r}, which is {_shape(focus[key])}"
+        )
+    # § one g9wsj5dx8@n0c4k
+    return _set_lens(givers, p[1:], focus[key], v, giver)
+
+
+def _int_or_string(v):
+    # § g9wsj5dx8.d@9exgg
+    if v.isascii() and v.isdigit() and (len(v) == 1 or not v.startswith("0")):
+        return int(v)
+    return v
+
+
+def _env_sort_key(k: str):
+    # § g9wsj5dx8.f@1a1sn
+    return tuple(
+        int(part) if part.isdecimal() else part for part in _ENV_KEY_PARTS.split(k)
+    )
+
+
 def __names_parse(names: list[tuple[str, str, str, int]]):
     """Read names, each with its text, its label and its rank: the highest counts."""
     ret = {}
@@ -1430,137 +1659,15 @@ def __names_parse(names: list[tuple[str, str, str, int]]):
     # None too, and whether it gave the value itself or a part of it.
     givers = {}
 
-    def _key(focus, key):
-        # § xpr80p7gs.a@r60q9
-        if isinstance(focus, list):
-            return key
-        return str(key) if isinstance(key, int) else key
-
-    def give(focus, key, v, giver):
-        givers[id(focus), key] = giver
-        if isinstance(v, (dict, list)):
-            givers[id(v), None] = giver
-            for k, item in v.items() if isinstance(v, dict) else enumerate(v):
-                give(v, k, item, giver)
-
-    def append(focus, index, v, label):
-        if not isinstance(index, int):
-            # § g9wsj5dx8.h@pazzy
-            raise EnvListFormatException(
-                f"{label} gives the key {index!r} to a list, which takes indexes"
-            )
-        if index != len(focus):
-            # § g9wsj5dx8.g@axafs
-            raise EnvListOrderException(
-                f"{label} gives the index {index} to a list that expects {len(focus)}"
-            )
-        focus.append(v)
-
-    def put(focus, key, v, giver):
-        rank, label, _ = giver
-        if not _has_index(focus, key):
-            if isinstance(focus, list):
-                append(focus, key, v, label)
-            else:
-                focus[key] = v
-            give(focus, key, v, giver)
-        elif _shape(focus[key]) != _shape(v):
-            # § b70k7h571@gaktx
-            raise ParseException(
-                f"{label} makes {key!r} {_shape(v)}, and it already is {_shape(focus[key])}"
-            )
-        else:
-            prior, prior_label, whole = givers[id(focus), key]
-            if rank == prior or not (whole or isinstance(v, dict)):
-                # § qwqkb130c.b@j82rt
-                raise ParseException(f"{prior_label} and {label} give the same key")
-            if isinstance(v, dict):
-                # § qwqkb130c.c@sy8ct
-                for k, item in v.items():
-                    put(focus[key], k, item, giver)
-            elif rank > prior:
-                # § qwqkb130c@x6dfn
-                focus[key] = v
-                give(focus, key, v, giver)
-
-    def set_lens(p, focus, v, giver):
-        rank, label, _ = giver
-        opener = (rank, label, False)
-        key = _key(focus, p[0])
-        after = p[1] if len(p) > 1 else None
-
-        # A word right after an index is a mistake, which the list refuses below.
-        word = isinstance(after, str) and after != ""
-        if isinstance(focus, list) and isinstance(key, int) and not word:
-            # § qwqkb130c.e@bm89a
-            list_rank, _, whole = givers[id(focus), None]
-            if whole and list_rank > rank:
-                return
-
-        # list (only if the focus/value is already a list or if it starts with element 0)
-        # § one g9wsj5dx8.b@yh7w3
-        parent_is_list = _has_index(focus, key) and isinstance(focus[key], list)
-        # § one g9wsj5dx8.c@ajkqs
-        is_index = isinstance(after, int) and (after == 0 or parent_is_list)
-
-        # compose path
-        if after and not is_index:
-            # § one xpr80p7gs@r3gaq
-            return set_lens([f"{p[0]}_{after}", *p[2:]], focus, v, giver)
-
-        # value
-        if after is None:
-            put(focus, key, v, giver)
-            return
-
-        # dict
-        if after == "":
-            # § xpr80p7gs@2fntm
-            # []{x} and {}{x}
-            if not _has_index(focus, key):
-                # § g9wsj5dx8.e@atgrp
-                put(focus, key, {}, opener)
-            elif not isinstance(focus[key], (dict, list)):
-                # § b70k7h571@d268s
-                raise ParseException(
-                    f"{label} cannot nest under {key!r}, which is {_shape(focus[key])}"
-                )
-            return set_lens(p[2:], focus[key], v, giver)
-
-        # [][x] and {}[x]
-        # § one g9wsj5dx8.a@9wgwc
-        if not _has_index(focus, key):
-            # § g9wsj5dx8.e@78rv8
-            put(focus, key, [], opener)
-        elif not parent_is_list:
-            # § b70k7h571@19w73
-            raise ParseException(
-                f"{label} cannot nest under {key!r}, which is {_shape(focus[key])}"
-            )
-        # § one g9wsj5dx8@3jg48
-        return set_lens(p[1:], focus[key], v, giver)
-
-    def int_or_string(v):
-        # § g9wsj5dx8.d@bafz9
-        if v.isascii() and v.isdigit() and (len(v) == 1 or not v.startswith("0")):
-            return int(v)
-        return v
-
-    def _env_sort_key(k: str):
-        # § g9wsj5dx8.f@hqjpt
-        return tuple(
-            int(part) if part.isdecimal() else part for part in _ENV_KEY_PARTS.split(k)
-        )
-
-    # § one qwqkb130c.a@hj8qj
+    # § one qwqkb130c.a@r093y
     for name, v, label, rank in sorted(names, key=lambda x: _env_sort_key(x[0])):
         if name.endswith("_"):
-            # § gs5et5wak@awca8
+            # § gs5et5wak@c1g9y
             try:
-                # § one gs5et5wak.a@dh5pd
+                # § one gs5et5wak.a@6j94d
                 v = _parse_hocon(v)
             except (ParseException, pyparsing.ParseBaseException, *_HOCON_ERRORS) as e:
-                # § gs5et5wak.b@fq7ns
+                # § gs5et5wak.b@46ghq
                 raise ParseException(
                     f"{label} ends with `{label[-1]}` and expects a nested config, got: {e}"
                 ) from e
@@ -1568,13 +1675,13 @@ def __names_parse(names: list[tuple[str, str, str, int]]):
 
         # The added underscores make three in a row of an empty first or last part too.
         if "___" in f"__{name}_":
-            # § xpr80p7gs.b@7tnx3
+            # § xpr80p7gs.b@z4kxz
             raise ParseException(f"{label} has an empty key")
 
-        # § one xpr80p7gs@j2ncn
-        path = [int_or_string(e) for e in name.split("_")]
+        # § one xpr80p7gs@9v567
+        path = [_int_or_string(e) for e in name.split("_")]
         # silcrow:skip
-        set_lens(path, ret, v, (rank, label, True))
+        _set_lens(givers, path, ret, v, (rank, label, True))
 
     return ret
 
