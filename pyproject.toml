@@ -1,6 +1,6 @@
 [project]
 name = "dataconf"
-version = "5.0.0"
+version = "5.1.0"
 description = "Simple dataclasses configuration management for Python with hocon/json/yaml/toml/properties/env-vars/dict/cli support."
 readme = "README.md"
 license = "MPL-2.0"
