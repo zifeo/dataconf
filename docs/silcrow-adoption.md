@@ -13,6 +13,8 @@ The rules named below are those of `silcrow agent adopt`:
 
 ## Decided
 
+`__parse` only chooses a function by type: what the tables below place in one of its branches is in `_parse_dataclass`, `_parse_union`, `_parse_interface` and the other `_parse_` functions, and what they place in `__names_parse` is also in `_put` and `_set_lens`. The cut moved code and changed no behaviour. `__parse` is marked `silcrow:technical`, so that a law about one type does not read the rules of the others.
+
 ### Sources
 
 | Gap | Rule | Change |
@@ -44,7 +46,7 @@ The rules named below are those of `silcrow agent adopt`:
 | Gap | Rule | Change |
 | --- | --- | --- |
 | Arguments did not convert text to numbers | owner, promise | `Multi.cli` turns strict mode off, as `Multi.env` does, for the whole chain. README updated. Test: `test_text_converts` |
-| Two shapes for one key lost a value | explicit | `put` and `set_lens` in `__names_parse` refuse them. Test: `test_two_shapes_for_one_key` |
+| Two shapes for one key lost a value | explicit | `_put` and `_set_lens` refuse them. Test: `test_two_shapes_for_one_key` |
 | A list given a key reported an order error | promise | `append` checks the format before the order. Test: `test_ls_with_a_key` |
 | Capitals changed the order in which indexes were read | promise | The variables are sorted by their lower-case name. Test: `test_order_ignores_capitals` |
 | `${NAME}` from the environment and a stray argument had no test | test | `test_nested_config_reads_the_environment`, `test_invalid` |
@@ -308,7 +310,7 @@ No draft is left, and no question for the owner.
 
 - **The class at the root of a dump.** `dumps` knows the class of the instance it is given, and no declared type. A config loaded through an interface at its root is written without `_type`, and does not load back where two subclasses have the same fields. Passing the declared type would take a new argument.
 - **Public documentation.** The `docs` list of the Silcrow block is empty, so no law is marked as a public promise. The owner has to name the public documentation first.
-- **Width of the pins of `__parse`.** A pin reads its function from the top down to its span, and `__parse` holds the rules of every type. An edit near its top drifts every pin below it. One function per type would narrow them, by a pure move.
+- **Depth of a config.** Each level of nesting takes two calls since `__parse` hands each type to a function of its own, so the recursion limit of Python ends a load at about 245 nested objects, and at about 490 in 4.0.1.
 - **`__version__`.** The marker is on its import in `dataconf/__init__.py`, and its pin skips the number, which each release changes. The equality with the metadata is held by `test_version_attribute`, and by the `extra-files` entry of `release-please-config.json`, which no marker can carry since JSON has no comments. Reading the number from the metadata would put the decision in one line of code.
 - **Shared defaults.** A change to a result can still show in the next load, as in 4.0.1, through a plain default of a section that is left out, `f: Frozen = Frozen([1])`. The class builds itself there and hands out the same object, and a copy would fail on one that cannot be copied.
 - **Quotes inside a HOCON key.** pyhocon cuts the key `"a\"b"` at its quote and `"""a.b"""` at its dot, and refuses the path `labels."a.b"`, as in 4.0.1. JSON text holds such keys whole. The fix belongs in pyhocon.
