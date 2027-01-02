@@ -1,23 +1,31 @@
+import copy
 import dataclasses
 import json
 import re
+import sys
 import typing
+from collections.abc import Iterator
 from collections.abc import Mapping as MappingAbc
 from collections.abc import MutableMapping
 from collections.abc import Sequence
 from dataclasses import MISSING
-from dataclasses import asdict
 from dataclasses import fields
 from dataclasses import is_dataclass
 from datetime import date
 from datetime import datetime
 from datetime import time
 from datetime import timedelta
+from decimal import Decimal
 from enum import Enum
 from enum import IntEnum
+from inspect import getargs
+from inspect import isabstract
 from inspect import isclass
+from itertools import product
 from pathlib import Path
+from pathlib import PurePath
 from types import UnionType
+from typing import Annotated
 from typing import Any
 from typing import Final
 from typing import ForwardRef
@@ -30,14 +38,18 @@ from uuid import UUID
 
 import pyparsing
 from dateutil.parser import isoparse
+from dateutil.parser import isoparser
 from dateutil.relativedelta import relativedelta
 from isodate import Duration
 from isodate import duration_isoformat
 from isodate import parse_duration
 from pyhocon import ConfigFactory
-from pyhocon.config_tree import ConfigList
+from pyhocon import HOCONConverter
 from pyhocon.config_tree import ConfigTree
+from pyhocon.config_tree import NoneValue
 from pyhocon.exceptions import ConfigException
+from yaml import YAMLError
+from yaml import safe_dump
 
 from dataconf.exceptions import AmbiguousSubclassException
 from dataconf.exceptions import EnvListFormatException
@@ -55,132 +67,540 @@ _BOOL_FALSE = {"false", "0", "no", "off", "f", "n"}
 
 
 def __parse_bool(value: Any):
+    # § s0phjzxr2@jc1fq
     if isinstance(value, bool):
         return value
     if isinstance(value, str):
         normalised = value.strip().lower()
         if normalised in _BOOL_TRUE:
+            # § s0phjzxr2.a@16fec
             return True
         if normalised in _BOOL_FALSE:
+            # § s0phjzxr2.b@tpmte
             return False
     return None
 
 
+def _listed_number(text: str, listed: Sequence[Any]) -> Any:
+    """The listed number or boolean that the text spells, or the text."""
+    for kind, read in ((int, int), (float, float), (bool, __parse_bool)):
+        try:
+            number = read(text)
+        except ValueError:
+            continue
+        for v in listed:
+            if type(v) is kind and v == number:
+                return v
+    return text
+
+
 def __parse_type(value: Any, clazz: type, path: str, check: bool):
+    # § bzb4axdr8@p8pqc
     try:
         if check:
             return value
     except TypeError:
         pass
 
+    # § one n5qb359q3.a@kpar7
     raise TypeConfigException(
-        f"expected type {clazz} at {path_to_str(path)}, got {type(value)}"
+        # § one ky5cfc0qb.a@dfn19
+        f"expected type {clazz} at {path_to_str(path)}, got {_given_type(value)}"
     )
 
 
+def _given_type(value: Any) -> type:
+    """The type to name in a message, without the classes of this module."""
+    return dict if isinstance(value, dict) else type(value)
+
+
 def is_union(origin):
+    # § q7872nfx3.a@d4a09
     return origin is Union or origin is UnionType
+
+
+def _union_members(clazz: Any) -> list[Any]:
+    # § q7872nfx3@whd0e
+    members = []
+    for arg in get_args(clazz):
+        # § one wk8bykfnm.a@nb2hv
+        member = _unwrap_type(arg)
+        if is_union(get_origin(member)):
+            members.extend(_union_members(member))
+        else:
+            members.append(member)
+    return members
 
 
 def is_optional(type: type | Any | str):
     # Optional = Union[T, NoneType]
-    return is_union(get_origin(type)) and NoneType in get_args(type)
+    clazz = _unwrap_type(type)
+    return is_union(get_origin(clazz)) and NoneType in _union_members(clazz)
 
 
-_UNION_CATCH = (
+def _kinds(clazz: Any) -> list[Any]:
+    """The types that a value of the declared type may have."""
+    clazz = _unwrap_type(clazz)
+    return _union_members(clazz) if is_union(get_origin(clazz)) else [clazz]
+
+
+def _item_kinds(kinds: list[Any], place: int | None) -> list[Any]:
+    """The same for an item, or for the value of a mapping when it has no place."""
+    # § hryhec8mm@9a9mc
+    items = []
+    for kind in kinds:
+        origin, args = get_origin(kind), get_args(kind)
+        if place is None:
+            declared = args[1:] if origin in _DICT_ORIGINS else ()
+        elif origin is tuple and Ellipsis not in args:
+            declared = args[place : place + 1]
+        else:
+            declared = args[:1] if origin in (list, tuple) else ()
+        for clazz in declared:
+            items += _kinds(clazz)
+    return items
+
+
+# What the load says when a type does not take a value, and another may.
+_REFUSALS = (
     TypeConfigException,
     MalformedConfigException,
     UnexpectedKeysException,
     ParseException,
-    TypeError,
-    ValueError,
-    KeyError,
-    AttributeError,
 )
 
+# Beside its own exceptions, pyhocon lets these out when two values do not combine,
+# when an included file is not UTF-8, when a reference holds dots alone and when a
+# duration is too large. Python refuses to read a number of thousands of digits with a
+# ValueError.
+_HOCON_ERRORS = (
+    ConfigException,
+    ValueError,
+    TypeError,
+    AttributeError,
+    IndexError,
+    OverflowError,
+)
+
+# An annotation written as text is an expression, and fails as one.
+_ANNOTATION_ERRORS = (
+    ArithmeticError,
+    AttributeError,
+    LookupError,
+    NameError,
+    SyntaxError,
+    TypeError,
+    ValueError,
+)
+
+UNPREFIXED = "UNSAFE_UNPREFIXED"
 _ENV_KEY_PARTS = re.compile(r"(\d+)")
-_HOCON_BARE_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+# An empty part, or a word after the index of a list, as in a_0_b.
+_NO_ENV_NAME = re.compile(
+    r"^_|^$|___|[^_]_0(?:_(?:0|[1-9][0-9]*))*_(?!(?:0|[1-9][0-9]*)(?:_|$))[^_]"
+)
 _DICT_ORIGINS = {dict, MappingAbc, MutableMapping}
+
+# The classes that hold one value or items. Any other plain class is an interface.
+_VALUE_CLASSES = (
+    NoneType,
+    int,
+    float,
+    str,
+    bytes,
+    date,
+    time,
+    timedelta,
+    relativedelta,
+    PurePath,
+    UUID,
+    Enum,
+    list,
+    tuple,
+    MappingAbc,
+)
+
+# What a format writes beside text, numbers, booleans and null.
+_OWN_TYPES = {"yaml": set, "hocon": Decimal, "toml": Decimal, "properties": Decimal}
+_YAML_KEYS = {bool, int, float, NoneType, date, datetime}
+
+
+class _Merged(dict):
+    """An object that several sources share, with the object of each in `parts`."""
+
+    parts: list[dict]
+
+
+def _merge(parts: list[dict]) -> _Merged:
+    merged = _Merged()
+    merged.parts = parts
+    for part in parts:
+        for k, v in part.items():
+            # § cd16kcq1b.a@taefh
+            if _is_mapping(merged.get(k)) and _is_mapping(v):
+                v = _merge([*_parts(merged[k]), v])
+            merged[k] = v
+    return merged
+
+
+class _Instance(dict):
+    """The fields of a dataclass instance found in a default, which is `of`."""
+
+    of: Any
+
+
+def _default_tree(value: Any, inside: bool = False) -> Any:
+    """A default in which each dataclass instance is an object to read."""
+    if is_dataclass(value) and not isinstance(value, type):
+        # § x1frjcha0@zskd9
+        tree = _Instance(
+            (f.name, _default_tree(getattr(value, f.name), True))
+            for f in fields(value)
+            if hasattr(value, f.name)
+        )
+        tree.of = value
+        return tree
+    if isinstance(value, dict):
+        return {k: _default_tree(v, inside) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_default_tree(v, inside) for v in value]
+    # § one x1frjcha0.c@k3556
+    return copy.deepcopy(value) if inside else value
+
+
+def _parts(value: dict) -> list[dict]:
+    return value.parts if isinstance(value, _Merged) else [value]
+
+
+def _layer(confs: list[Any]) -> Any:
+    # § one cd16kcq1b.e@s0z3r
+    held = [conf for conf in confs if not _is_mapping(conf) or conf]
+    if not held:
+        # § cd16kcq1b.c@9g3dr
+        return {}
+    roots = sorted({_shape(conf) for conf in held})
+    if len(roots) > 1:
+        # § cd16kcq1b.f@115ds
+        raise ParseException(
+            f"one source has {roots[0]} at its root and another has {roots[1]}"
+        )
+    # § one cd16kcq1b.g@wk3ex
+    return _merge(held) if _is_mapping(held[-1]) else held[-1]
+
+
+def _one_spelling(value: dict, names: list[str], path: str) -> dict:
+    dashed = {name.replace("_", "-"): name for name in names if "_" in name}
+    parts = []
+    for part in _parts(value):
+        for dash, name in dashed.items():
+            if dash in part and name in part:
+                # § one cd16kcq1b.d@gq0b0, n5qb359q3.h@mw53t
+                raise ParseException(
+                    f"one source gives both {dash!r} and {name!r} at {path_to_str(path)}"
+                )
+        # § one hxnwcjcys@bb2yz
+        parts.append({dashed.get(k, k): v for k, v in part.items()})
+    # § one cd16kcq1b.b@zwb9r
+    return _merge(parts)
+
+
+def _key_text(key: Any, path: str) -> str:
+    if isinstance(key, Enum):
+        value = key.value
+        text = str.__str__(value) if isinstance(value, str) else str(value)
+        try:
+            # silcrow:skip
+            by_value = __parse(text, type(key), path, False, False) is key
+        except TypeConfigException:
+            by_value = False
+        return text if by_value else key.name
+    if isinstance(key, (bytes, timedelta, relativedelta)):
+        # str() of these is no text that their type loads from.
+        # silcrow:skip
+        return __generate(key, path, "json")
+    return str.__str__(key) if isinstance(key, str) else str(key)
+
+
+def _tree(value: Any, path: str = "") -> Any:
+    # § kv8z0tn7w@63ydb
+    if isinstance(value, MappingAbc):
+        hocon = isinstance(value, ConfigTree)
+        tree = {}
+        # ConfigTree splits the keys it is asked for at their dots.
+        for k, v in dict.items(value) if hocon else value.items():
+            # § one syfs37wmc@x2yw9, yfywyagwv.a@ssg7m
+            key = k.strip('"') if hocon else _key_text(k, path)
+            if key == "":
+                # § yfywyagwv.b@j18qe
+                raise ParseException(f"empty key at {path_to_str(path)}")
+            if key in tree:
+                # § syfs37wmc.a@tfzq2
+                raise ParseException(
+                    f"two keys have the text form {key!r} at {path_to_str(path)}"
+                )
+            # § one yfywyagwv@z9bj5
+            tree[key] = _tree(v, f"{path}.{key}")
+        return tree
+    if isinstance(value, list):
+        return [_tree(v, f"{path}[]") for v in value]
+    if isinstance(value, tuple):
+        return tuple(_tree(v, f"{path}[]") for v in value)
+    return None if isinstance(value, NoneValue) else value
+
+
+def _json_object(pairs: list[tuple[str, Any]]) -> dict:
+    # § bdyazmbqn.b@yr2a7
+    return _merge([{k: v} for k, v in pairs])
+
+
+def _parse_hocon(text: str, basedir: str | None = None) -> Any:
+    # pyhocon keeps the escapes of JSON as they are and drops empty list items.
+    if text.lstrip()[:1] in ("{", "["):
+        # § bdyazmbqn@p5jv3
+        try:
+            data = json.loads(text, object_pairs_hook=_json_object)
+        except json.JSONDecodeError:
+            # § bdyazmbqn.a@9gf4f
+            pass
+        else:
+            return _tree(data)
+    # § one bxztamats@ygfmg
+    try:
+        return _tree(ConfigFactory.parse_string(text, basedir))
+    except AttributeError:
+        if not text.lstrip().startswith("["):
+            raise
+        # pyhocon resolves a reference inside an object alone.
+        return _tree(ConfigFactory.parse_string(f'"[]" = {text}', basedir))["[]"]
 
 
 def _type_hints(clazz: type) -> dict[str, Any]:
+    # § knmj28401@s6tzt
     try:
         return get_type_hints(clazz)
-    except (NameError, TypeError, AttributeError):
-        return {}
+    except _ANNOTATION_ERRORS:
+        pass
+
+    hints = {}
+    for name, f in clazz.__dataclass_fields__.items():
+        owner = next(
+            base
+            for base in reversed(clazz.__mro__)
+            if vars(base).get("__dataclass_fields__", {}).get(name) is f
+        )
+        alone = type(owner.__name__, (), {"__annotations__": {name: f.type}})
+        try:
+            # The module comes first, as get_type_hints does for a class: a field may
+            # have the name of its own type.
+            hints |= get_type_hints(
+                alone,
+                globalns=dict(vars(owner)),
+                localns=getattr(sys.modules.get(owner.__module__), "__dict__", {}),
+            )
+        except _ANNOTATION_ERRORS:
+            # § knmj28401.a@h35nd
+            continue
+    return hints
+
+
+def _constructor_args(clazz: type):
+    hints = _type_hints(clazz)
+    for f in clazz.__dataclass_fields__.values():
+        # § one hje7mp07j@4meqw
+        if f._field_type is dataclasses._FIELD_CLASSVAR or not f.init:
+            continue
+        ftype = hints.get(f.name, f.type)
+        # § one hje7mp07j.a@2jae8
+        if isinstance(ftype, dataclasses.InitVar):
+            ftype = ftype.type
+        # § one wk8bykfnm.a@mbt49
+        yield f, _unwrap_type(ftype)
 
 
 def _unwrap_type(clazz: Any) -> Any:
+    # § wk8bykfnm@ve4mb
     if clazz is None:
         return clazz
+    supertype = getattr(clazz, "__supertype__", None)
+    if supertype is not None:
+        return _unwrap_type(supertype)
     origin = get_origin(clazz)
-    if origin is Final:
+    # § one wk8bykfnm.b@tvwqt
+    if origin in (Final, Annotated):
         args = get_args(clazz)
         return _unwrap_type(args[0]) if args else clazz
     type_alias = getattr(typing, "TypeAliasType", None)
     if type_alias is not None and isinstance(clazz, type_alias):
-        return _unwrap_type(clazz.__value__)
+        try:
+            return _unwrap_type(clazz.__value__)
+        except _ANNOTATION_ERRORS:
+            # Python evaluates an alias here only. Its name stays an unresolved text.
+            # § knmj28401.a@7rs5n
+            return clazz.__name__
     return clazz
 
 
 def _is_mapping(value: Any) -> bool:
-    return isinstance(value, (ConfigTree, dict)) and not isinstance(value, ConfigList)
+    return isinstance(value, dict)
+
+
+def _is_collection(value: Any) -> bool:
+    return _is_mapping(value) or (
+        isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
+    )
 
 
 def _plain(value: Any) -> Any:
-    if isinstance(value, (ConfigTree, dict)):
+    # § hbvzby4d3@m03ta
+    if isinstance(value, dict):
         return {k: _plain(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple, ConfigList)):
+    if isinstance(value, (list, tuple)):
         return [_plain(v) for v in value]
     return value
 
 
 def _sequence_from(value: Any, path: str, clazz: type):
+    # § gj88bxsaa@d5c18
+    # § one gj88bxsaa.e@ndamr
     if value is None:
+        # § n5qb359q3.c@k5esr
         raise MalformedConfigException(
-            f"expected list at {path_to_str(path)} but received None"
+            f"expected {clazz.__name__} at {path_to_str(path)} but received None"
         )
-    if isinstance(value, str):
-        raise TypeConfigException(
-            f"expected type {clazz} at {path_to_str(path)}, got {type(value)}"
-        )
-    if isinstance(value, ConfigTree):
+    if isinstance(value, (str, bytes, bytearray)):
+        # § gj88bxsaa.d@pav3q
+        return __parse_type(value, clazz, path, False)
+    if _is_mapping(value):
         keys = list(value.keys())
         if not keys:
-            raise TypeConfigException(
-                f"expected type {clazz} at {path_to_str(path)}, got {type(value)}"
-            )
+            # § gj88bxsaa.c@rb0d6
+            return __parse_type(value, clazz, path, False)
         try:
             idxs = [int(k) for k in keys]
         except (TypeError, ValueError):
-            raise TypeConfigException(
-                f"expected type {clazz} at {path_to_str(path)}, got {type(value)}"
-            )
+            # § gj88bxsaa.c@p3jcs
+            return __parse_type(value, clazz, path, False)
         if set(idxs) != set(range(len(idxs))):
-            raise TypeConfigException(
-                f"expected type {clazz} at {path_to_str(path)}, got {type(value)}"
-            )
+            # § gj88bxsaa.c@zka3b
+            return __parse_type(value, clazz, path, False)
+        # § one gj88bxsaa.b@f07rm
         return [value[k] for k in sorted(keys, key=lambda k: int(k))]
-    if isinstance(value, (list, tuple, ConfigList)):
+    if isinstance(value, Sequence):
+        # § gj88bxsaa.a@8cyxd
         return list(value)
-    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
-        return list(value)
-    raise TypeConfigException(
-        f"expected type {clazz} at {path_to_str(path)}, got {type(value)}"
-    )
+    return __parse_type(value, clazz, path, False)
 
 
-def _relativedelta_iso(value: relativedelta) -> str:
-    return duration_isoformat(
-        Duration(
-            years=value.years,
-            months=value.months,
-            days=value.days,
-            hours=value.hours,
-            minutes=value.minutes,
-            seconds=value.seconds + value.microseconds / 1_000_000,
+def _with_day(text: str) -> str:
+    # § wcxge63vj.e@ft90b
+    if re.fullmatch(r"\d{4}(-\d\d|-?W\d\d)?", text):
+        raise ValueError(f"{text!r} names no day")
+    return text
+
+
+def _relativedelta_iso(value: relativedelta, path: str) -> str:
+    # § kphmn82k8.b@k6csx
+    parts = {
+        unit: getattr(value, unit)
+        for unit in (
+            "years",
+            "months",
+            "days",
+            "hours",
+            "minutes",
+            "seconds",
+            "microseconds",
         )
-    )
+    }
+    duration = Duration(**parts)
+    text = duration_isoformat(duration)
+    if relativedelta(**parts) != value or parse_duration(text) != duration:
+        # § vrzeva34k.d@ca5sz
+        raise ParseException(
+            f"no ISO 8601 duration expresses {value!r} at {path_to_str(path)}"
+        )
+    return text
+
+
+def _absent_section(owners: tuple[type, ...], name: str, clazz: type, path: str) -> Any:
+    """Build the dataclass that the last owner requires under the absent name."""
+    if isabstract(clazz):
+        # § g7fzegeny.b@se5pr
+        raise TypeConfigException(
+            f"abstract type {clazz} cannot be built at {path_to_str(f'{path}.{name}')}"
+        )
+    refusal = f'expected type {owners[-1]} at {path_to_str(path)}, no field "{name}" found and {clazz} cannot be implicitly created'
+    if clazz in owners:
+        # § dmv805kg4.g@9q0q9
+        raise MalformedConfigException(f"{refusal}, since it requires itself")
+    # § dmv805kg4.c@a9tye
+    args = {}
+    for f, ftype in _constructor_args(clazz):
+        if f.default is not MISSING or f.default_factory is not MISSING:
+            continue
+        if is_optional(ftype):
+            args[f.name] = None
+        elif is_dataclass(ftype):
+            args[f.name] = _absent_section(
+                (*owners, clazz), f.name, ftype, f"{path}.{name}"
+            )
+        else:
+            # § one dmv805kg4.d@2g5nj, n5qb359q3.c@h0618
+            raise MalformedConfigException(refusal)
+    return clazz(**args)
+
+
+def _dataclass_children(clazz: type) -> list[list[type]]:
+    """The dataclasses below the class, the nearest first, level by level."""
+    # § cw5wwagxy@632b3
+    levels = []
+    level = [clazz]
+    while level:
+        # slots=True rebuilds the class with the same fields object, and the first one
+        # stays in __subclasses__() until it is collected.
+        children = {
+            id(vars(c).get("__dataclass_fields__", c)): c
+            for parent in level
+            # Called on `type` itself, parent.__subclasses__() would miss its argument.
+            for c in type.__subclasses__(parent)
+        }
+        level = sorted(children.values(), key=lambda c: c.__name__)
+        levels.append([c for c in level if is_dataclass(c)])
+    return levels
+
+
+def _is_named(clazz: type, name: Any) -> bool:
+    # § gvq8v43gc.a@t0kcg
+    return f".{clazz.__module__}.{clazz.__name__}".endswith(f".{name}")
+
+
+def _has_type_field(clazz: type) -> bool:
+    return any(f.name == "_type" for f, _ in _constructor_args(clazz))
+
+
+def _type_name(clazz: type, kinds: Sequence[Any]) -> str | None:
+    """What `_type` holds where these types leave a choice of class."""
+    classes = {kind for kind in kinds if is_dataclass(kind)}
+    parts = f"{clazz.__module__}.{clazz.__name__}".split(".")
+    names = [".".join(parts[i:]) for i in reversed(range(len(parts)))]
+    # A module imported later may add a subclass of any name to an interface.
+    # § one hryhec8mm.b@gmbvt
+    if any(
+        isclass(kind)
+        and kind is not Any
+        and not is_dataclass(kind)
+        and not issubclass(kind, _VALUE_CLASSES)
+        for kind in kinds
+    ):
+        return names[-1]
+    # § one hryhec8mm@mr17x
+    if len(classes) < 2:
+        return None
+    # § one hryhec8mm.a@zv2ya
+    for name in names:
+        if not any(_is_named(other, name) for other in classes - {clazz}):
+            return name
+    return names[-1]
 
 
 def _has_index(focus, key) -> bool:
@@ -190,216 +610,277 @@ def _has_index(focus, key) -> bool:
 
 
 def __parse(value: any, clazz: type, path: str, strict: bool, ignore_unexpected: bool):
+    # § one wk8bykfnm@g9sx4
+    clazz = _unwrap_type(clazz)
+
     if isinstance(clazz, (str, ForwardRef)):
+        # § knmj28401.a@6n4gh
         raise TypeConfigException(
             f"unresolved type annotation {clazz!r} at {path_to_str(path)}"
         )
 
-    clazz = _unwrap_type(clazz)
-
-    supertype = getattr(clazz, "__supertype__", None)
-    if supertype is not None:
-        return __parse(value, supertype, path, strict, ignore_unexpected)
-
-    if is_dataclass(clazz) and is_dataclass(value) and isinstance(value, clazz):
+    # isinstance raises for Any and for a protocol.
+    if is_dataclass(value) and clazz in type(value).__mro__:
         return value
 
+    if isinstance(value, _Instance):
+        own = type(value.of)
+        # signature() would read the annotations, and object.__init__ has no code.
+        code = getattr(own.__init__, "__code__", None)
+        if not any(kind in own.__mro__ for kind in _kinds(clazz)):
+            # § x1frjcha0.b@122xt
+            value = dict(value)
+        elif code and set(getargs(code).args[1:]) == set(value):
+            # § x1frjcha0@29tk8
+            clazz = own
+        else:
+            # § x1frjcha0.a@cbmhv
+            kept = copy.deepcopy(value.of)
+            for f, ftype in _constructor_args(own):
+                if f.name in value:
+                    fpath = f"{path}.{f.name}"
+                    item = __parse(
+                        value[f.name], ftype, fpath, strict, ignore_unexpected
+                    )
+                    object.__setattr__(kept, f.name, item)
+            return kept
+
     if is_dataclass(clazz):
+        # § one g7fzegeny.a@48wdc
         if not _is_mapping(value):
+            return __parse_type(value, clazz, path, False)
+        if isabstract(clazz):
+            # § g7fzegeny.b@vjp1b
             raise TypeConfigException(
-                f"expected type {clazz} at {path_to_str(path)}, got {type(value)}"
+                f"abstract type {clazz} cannot be built at {path_to_str(path)}"
             )
 
         fs = {}
         used_keys = set()
-        hints = _type_hints(clazz)
+        constructor_args = list(_constructor_args(clazz))
+        value = _one_spelling(value, [f.name for f, _ in constructor_args], path)
 
-        for f in fields(clazz):
-            if not f.init:
-                continue
-            ftype = hints.get(f.name, f.type)
-            if isinstance(ftype, (str, ForwardRef)):
-                raise TypeConfigException(
-                    f"unresolved type annotation {ftype!r} at {path_to_str(path)}.{f.name}"
-                )
+        # § one gvq8v43gc.e@f8knv
+        name = None if _has_type_field(clazz) else value.get("_type")
+        # § one gvq8v43gc.c@enpsm
+        if name not in (None, "") and not _is_named(clazz, name):
+            # § one gvq8v43gc.d@8t16c, n5qb359q3.a@tsdac
+            raise TypeConfigException(
+                f"expected type {clazz} at {path_to_str(path)}, and '_type' names {name!r}"
+            )
+
+        for f, ftype in constructor_args:
+            # § one ky5cfc0qb.d@se46g
+            fpath = f"{path}.{f.name}"
+            # § one dmv805kg4@8bwjm
             if f.name in value:
+                # § hxnwcjcys@6w0da
+                # § one dmv805kg4.f@g73v3
                 val = value[f.name]
                 used_keys.add(f.name)
-            elif f.name.replace("_", "-") in value:
-                used_keys.add(f.name.replace("_", "-"))
-                val = value[f.name.replace("_", "-")]
-            else:
-                if callable(f.default_factory):
-                    val = f.default_factory()
-                else:
-                    val = f.default
-                if is_dataclass(val):
-                    # if val is a dataclass, convert to ConfigTree
-                    val = ConfigFactory.from_dict(asdict(val))
-
-            if val is not MISSING:
-                fs[f.name] = __parse(
-                    val, ftype, f"{path}.{f.name}", strict, ignore_unexpected
+            elif (
+                f._field_type is dataclasses._FIELD_INITVAR and f.default is not MISSING
+            ):
+                # § hje7mp07j.b@mq8j8
+                continue
+            elif f.default_factory is not MISSING or f.default is not MISSING:
+                # § dmv805kg4.a@72mye
+                val = _default_tree(
+                    f.default_factory() if f.default is MISSING else f.default
                 )
+
+            elif isinstance(ftype, (str, ForwardRef)):
+                # Refused below: the type would say whether the field may be absent.
+                val = None
 
             elif is_optional(ftype):
                 # Optional not found
+                # § dmv805kg4.b@nxmsf
                 fs[f.name] = None
+                continue
 
             elif is_dataclass(ftype):
-                nested_hints = _type_hints(ftype)
-                nested_fields = [nf for nf in fields(ftype) if nf.init]
-                if all(
-                    field.default is not MISSING
-                    or field.default_factory is not MISSING
-                    or is_optional(nested_hints.get(field.name, field.type))
-                    for field in nested_fields
-                ):
-                    fs[f.name] = ftype(
-                        **{
-                            field.name: None
-                            for field in nested_fields
-                            if is_optional(nested_hints.get(field.name, field.type))
-                            and field.default is MISSING
-                            and field.default_factory is MISSING
-                        }
-                    )
-                else:
-                    raise MalformedConfigException(
-                        f'expected type {clazz} at {path_to_str(path)}, no field "{f.name}" found and {ftype} cannot be implicitly created'
-                    )
+                fs[f.name] = _absent_section((clazz,), f.name, ftype, path)
+                continue
 
             else:
+                # § dmv805kg4.e@heats
                 raise MalformedConfigException(
                     f'expected type {clazz} at {path_to_str(path)}, no field "{f.name}" found'
                 )
 
-        for name, f in getattr(clazz, "__dataclass_fields__", {}).items():
-            if getattr(f, "_field_type", None) != dataclasses._FIELD_INITVAR:
-                continue
-            ftype = hints.get(name, f.type)
-            if type(ftype).__name__ == "InitVar":
-                ftype = getattr(ftype, "type", Any)
-            if name in value:
-                used_keys.add(name)
-                fs[name] = __parse(
-                    value[name], ftype, f"{path}.{name}", strict, ignore_unexpected
-                )
-            elif f.default is not MISSING or callable(f.default_factory):
-                continue
-            else:
-                raise MalformedConfigException(
-                    f'expected type {clazz} at {path_to_str(path)}, no field "{name}" found'
-                )
+            # § one ky5cfc0qb@w8vsm
+            fs[f.name] = __parse(val, ftype, fpath, strict, ignore_unexpected)
 
+        # § hy1a8pc0m@cejry
         unexpected_keys = set(value.keys()) - used_keys
         unexpected_keys.discard("_type")
+        # § one hy1a8pc0m.a@4krzp
         if len(unexpected_keys) > 0 and not ignore_unexpected:
+            # § n5qb359q3.d@jyvcy
             raise UnexpectedKeysException(
                 f'unexpected key(s) "{", ".join(map(str, unexpected_keys))}" detected for type {clazz} at {path_to_str(path)}'
             )
+        # § end hy1a8pc0m
 
+        # § one g7fzegeny@ybdm2
         return clazz(**fs)
 
     origin = get_origin(clazz)
     args = get_args(clazz)
 
     if clazz is list or origin is list:
-        if len(args) != 1:
-            raise MissingTypeException("expected list with type information: List[?]")
+        # § one c3y22kjv3@dd5jv
+        if len(args) != 1 and _is_collection(value):
+            # § n5qb359q3.f@v24zp
+            raise MissingTypeException(
+                f"expected list with type information at {path_to_str(path)}: List[?]"
+            )
 
-        parse_candidate = args[0]
+        # § one c3y22kjv3.a@ch03c, rmpjdhqng.b@kxp3e
         return [
-            __parse(v, parse_candidate, f"{path}[]", strict, ignore_unexpected)
+            __parse(v, args[0], f"{path}[]", strict, ignore_unexpected)
             for v in _sequence_from(value, path, list)
         ]
 
-    if clazz is tuple:
-        raise MissingTypeException("expected tuple with type information: Tuple[?]")
+    if clazz is tuple or origin is tuple:
+        # typing.Tuple has the origin and the arguments of tuple[()].
+        # § one c3y22kjv3@5vnza
+        if clazz in (tuple, typing.Tuple) and _is_collection(value):  # noqa: UP006
+            # § n5qb359q3.f@q14cr
+            raise MissingTypeException(
+                f"expected tuple with type information at {path_to_str(path)}: Tuple[?]"
+            )
 
-    if origin is tuple:
         seq = _sequence_from(value, path, tuple)
+        # § one ey2zmpjbj.b@bkg12
         if args == ():
             if len(seq) != 0:
+                # § n5qb359q3.c@fw4ae
                 raise MalformedConfigException(
-                    "number of provided values does not match expected number of values for tuple."
+                    f"expected 0 values for tuple at {path_to_str(path)}, got {len(seq)}"
                 )
             return ()
 
-        if len(args) < 1:
-            raise MissingTypeException("expected tuple with type information: Tuple[?]")
-
         has_ellipsis = args[-1] == Ellipsis
         if has_ellipsis and len(args) != 2:
+            # § n5qb359q3.f@h8y4n
             raise MissingTypeException(
-                "expected one type since ellipsis is used: Tuple[?, ...]"
+                f"expected one type since ellipsis is used at {path_to_str(path)}: Tuple[?, ...]"
             )
+        # § ey2zmpjbj@q6xrz
+        # § one ey2zmpjbj.a@rk7pv
         _args = args if not has_ellipsis else [args[0]] * len(seq)
         if len(seq) != len(_args):
+            # § n5qb359q3.c@qtdpe
             raise MalformedConfigException(
-                "number of provided values does not match expected number of values for tuple."
+                f"expected {len(_args)} values for tuple at {path_to_str(path)}, got {len(seq)}"
             )
+        # § one c3y22kjv3.a@csf1m
         return tuple(
             __parse(v, arg, f"{path}[]", strict, ignore_unexpected)
             for v, arg in zip(seq, _args)
         )
 
-    if clazz is dict or origin in _DICT_ORIGINS:
-        if len(args) != 2:
-            raise MissingTypeException(
-                "expected dict with type information: Dict[?, ?]"
-            )
-        if value is None:
-            raise MalformedConfigException(
-                f"expected dict at {path_to_str(path)} but received None"
-            )
+    if clazz in _DICT_ORIGINS or origin in _DICT_ORIGINS:
+        # § jx2wqqx3h@j224y
+        # § one jx2wqqx3h.a@18s2r
         if not _is_mapping(value):
-            raise TypeConfigException(
-                f"expected type {clazz} at {path_to_str(path)}, got {type(value)}"
+            if value is None:
+                # § n5qb359q3.c@08r1b
+                raise MalformedConfigException(
+                    f"expected dict at {path_to_str(path)} but received None"
+                )
+            return __parse_type(value, clazz, path, False)
+        # § one c3y22kjv3@rjr73
+        if len(args) != 2:
+            # § n5qb359q3.f@36ah2
+            raise MissingTypeException(
+                f"expected dict with type information at {path_to_str(path)}: Dict[?, ?]"
             )
-        parse_candidate = args[1]
-        return {
-            k: __parse(v, parse_candidate, f"{path}.{k}", strict, ignore_unexpected)
-            for k, v in value.items()
-        }
+        key_type, parse_candidate = args
+        parsed = {}
+        for k, v in value.items():
+            # A source has text keys alone, so a number is always spelled as text.
+            # § one jx2wqqx3h.b@je7h4
+            key = __parse(
+                k, key_type, f"key {k!r} of {path_to_str(path)}", False, False
+            )
+            if key in parsed:
+                # § one jx2wqqx3h.c@rjnby, n5qb359q3.h@cc656
+                raise ParseException(
+                    f"the key {k!r} equals another key once read as {key_type} at {path_to_str(path)}"
+                )
+            # § one c3y22kjv3.a@hwr82, rmpjdhqng.b@xjn5r
+            parsed[key] = __parse(
+                v,
+                parse_candidate,
+                # § one ky5cfc0qb.d@38kcv
+                f"{path}.{k}",
+                strict,
+                ignore_unexpected,
+            )
+        return parsed
 
     if is_union(origin):
         # Optional = Union[T, NoneType]
-        has_none = False
-        candidates = []
-        for parse_candidate in args:
-            if parse_candidate is NoneType:
-                has_none = True
-            else:
-                candidates.append(parse_candidate)
+        members = _union_members(clazz)
+        has_none = NoneType in members
+        candidates = [m for m in members if m is not NoneType]
 
         ignore_flags = (False, True) if ignore_unexpected else (False,)
+        # § one q7872nfx3.d@rkkcd
         for ignore_flag in ignore_flags:
+            failures = []
+            # § one q7872nfx3@4h8fv
             for parse_candidate in candidates:
-                if parse_candidate is bool and str in args and isinstance(value, str):
+                # § one q7872nfx3.c@pt1ma
+                if (
+                    parse_candidate is bool
+                    and str in members
+                    and isinstance(value, str)
+                ):
                     continue
+                # § one svmphfmwn.a@3gfcp, jkkcpx44y@w0h9v
                 try:
                     return __parse(value, parse_candidate, path, strict, ignore_flag)
-                except _UNION_CATCH:
-                    continue
+                except _REFUSALS as e:
+                    # § q7872nfx3.g@e7chh
+                    failures += [str(e)]
 
         if has_none and value is None:
+            # § q7872nfx3.b@py0hm
             return None
 
-        raise TypeConfigException(
-            f"expected one of {', '.join(map(str, args))} at {path_to_str(path)}, got {type(value)}"
-        )
+        expected = f"expected one of {', '.join(map(str, args))}"
+        wrong_type = f" at {path_to_str(path)}, got {_given_type(value)}"
+        # § q7872nfx3.f@2mx7s
+        reasons = [f for f in failures if not f.endswith(wrong_type)]
+        if reasons and value is not None:
+            listed = "\n- ".join(reasons)
+            # § one n5qb359q3.b@3mr0f
+            raise TypeConfigException(
+                f"{expected} at {path_to_str(path)}, failed members:\n- {listed}"
+            )
+        # § end q7872nfx3.f
+
+        # § one q7872nfx3.e@8cscx
+        raise TypeConfigException(f"{expected}{wrong_type}")
 
     if clazz is bool:
+        # § s0phjzxr2.c@cg5p3
         parsed = __parse_bool(value)
         if parsed is not None:
             return parsed
         return __parse_type(value, clazz, path, False)
 
     if clazz is int:
+        # § one dz5r8tyx9@6amw9
         if isinstance(value, bool):
             return __parse_type(value, clazz, path, False)
+        # § jygrfszgy@mesh7
         if not strict and isinstance(value, str):
+            # § jygrfszgy.a@pe04b
             try:
                 value = int(value)
             except ValueError:
@@ -407,163 +888,228 @@ def __parse(value: any, clazz: type, path: str, strict: bool, ignore_unexpected:
         return __parse_type(value, clazz, path, isinstance(value, int))
 
     if clazz is float:
+        # § one dz5r8tyx9@38rb4
         if isinstance(value, bool):
             return __parse_type(value, clazz, path, False)
+        # § jygrfszgy@j9hfq
         if not strict and isinstance(value, str):
+            # § jygrfszgy.a@hdsvv
             try:
                 value = float(value)
             except ValueError:
                 pass
+        # § one fnb49grkm@bnwvs
         return __parse_type(value, clazz, path, isinstance(value, (float, int)))
 
     if clazz is str:
         return __parse_type(value, clazz, path, isinstance(value, str))
 
+    # § one hbvzby4d3@gq46s
     if clazz is Any:
         return _plain(value)
 
     if isclass(clazz) and (issubclass(clazz, Enum) or issubclass(clazz, IntEnum)):
         if isinstance(value, clazz):
             return value
-        try:
-            if isinstance(value, int) and not isinstance(value, bool):
-                return clazz(value)
-            if isinstance(value, str):
-                try:
-                    return clazz[value]
-                except KeyError:
-                    return clazz(value)
-        except (KeyError, ValueError):
+        # § one dz5r8tyx9@s0v3v
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
             raise TypeConfigException(
-                f"expected type {clazz} at {path_to_str(path)}, got {value!r}"
+                f"expected str or int at {path_to_str(path)}, got {_given_type(value)}"
             )
+        # § one bbeczeamd.a@thsf6
+        if isinstance(value, str) and value in clazz.__members__:
+            return clazz[value]
+        # § one bbeczeamd@bm2jw
+        try:
+            return clazz(value)
+        except (KeyError, ValueError):
+            pass
+        named = {}
+        if isinstance(value, str):
+            # § one bbeczeamd.b@st1hk
+            if not strict:
+                number = _listed_number(value, [m.value for m in clazz])
+                if number is not value:
+                    return clazz(number)
+            # § bbeczeamd.c@r4wxx
+            named = {
+                m.name: m
+                for name, m in clazz.__members__.items()
+                if name.casefold() == value.casefold()
+            }
+            if len(named) == 1:
+                return next(iter(named.values()))
+            # § end bbeczeamd.c
+        # § bbeczeamd.d@kbepx
+        several = f", which could be {', '.join(named)}" if named else ""
         raise TypeConfigException(
-            f"expected str or int at {path_to_str(path)}, got {type(value)}"
+            f"expected type {clazz} at {path_to_str(path)}, got {value!r}{several}"
         )
 
     if isclass(clazz) and issubclass(clazz, Path):
+        # § jtrwqnx3s.a@tgksf
         if isinstance(value, (str, Path)):
             return clazz(value)
-        raise TypeConfigException(
-            f"expected type {clazz} at {path_to_str(path)}, got {type(value)}"
-        )
+        return __parse_type(value, clazz, path, False)
 
     if get_origin(clazz) is (Literal):
+        # § b9pzfjy3a@j5ad9
         if any(v == value and type(v) is type(value) for v in args):
             return value
+        if not strict and isinstance(value, str):
+            # § b9pzfjy3a.a@j518n
+            listed = _listed_number(value, args)
+            if listed is not value:
+                return listed
         raise TypeConfigException(
             f"expected one of {', '.join(map(str, args))} at {path_to_str(path)}, got {value}"
         )
 
     if clazz is time:
-        if isinstance(value, time) and not isinstance(value, datetime):
+        # § wcxge63vj@5h4ms
+        if isinstance(value, time):
             return value
-        if isinstance(value, datetime):
-            return value.timetz() if value.tzinfo else value.time()
         raw = __parse_type(value, clazz, path, isinstance(value, str))
+        # § one wcxge63vj.a@0r4q1
         try:
+            # Python reads the day 20000101 as the time 20:00:01.01.
+            # § one wcxge63vj.c@9s1p1
+            if re.match(r"T?\d{7}", raw):
+                raise ValueError(f"{raw!r} has more digits than a time")
+            # § one wcxge63vj.d@cxw1t
             return time.fromisoformat(raw)
-        except ValueError:
-            try:
-                parsed = isoparse(raw)
-            except ValueError as e:
-                raise ParseException(
-                    f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
-                )
-            return parsed.timetz() if parsed.tzinfo else parsed.time()
+        except ValueError as e:
+            # § n5qb359q3.g@5fkew
+            raise ParseException(
+                f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
+            )
 
     if clazz is datetime:
+        # § wcxge63vj@akh72
         if isinstance(value, datetime):
             return value
         if isinstance(value, date):
+            # § wcxge63vj.b@xzetr
             return datetime.combine(value, datetime.min.time())
         dt = __parse_type(value, clazz, path, isinstance(value, str))
+        # § one wcxge63vj.a@2rb6q
         try:
-            return isoparse(dt)
-        except ValueError as e:
+            # § one wcxge63vj.d@n4gph
+            return isoparse(_with_day(dt))
+        except (ValueError, OverflowError) as e:
+            # § n5qb359q3.g@ah0cz
             raise ParseException(
                 f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
             )
 
     if clazz is date:
-        if isinstance(value, datetime):
-            return value.date()
-        if isinstance(value, date):
+        # § wcxge63vj@f5yvz
+        # § one wcxge63vj.c@ccd4z
+        if isinstance(value, date) and not isinstance(value, datetime):
             return value
         dt = __parse_type(value, clazz, path, isinstance(value, str))
+        # § one wcxge63vj.a@hr0kf
         try:
-            return isoparse(dt).date()
-        except ValueError as e:
+            # § one wcxge63vj.c@2a3jh
+            return isoparser().parse_isodate(_with_day(dt))
+        except (ValueError, OverflowError) as e:
+            # § n5qb359q3.g@vxp3a
             raise ParseException(
                 f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
             )
 
     if clazz is timedelta:
+        # § gjwywnjqq@1tdqe
         if isinstance(value, timedelta) and not isinstance(value, relativedelta):
             return value
-        if isinstance(value, relativedelta):
-            if value.years or value.months:
-                raise ParseException(
-                    "The ISO 8601 duration provided can not contain years or months"
-                )
-            return timedelta(
-                days=value.days,
-                hours=value.hours,
-                minutes=value.minutes,
-                seconds=value.seconds,
-                microseconds=value.microseconds,
-            )
-        dt = __parse_type(value, clazz, path, isinstance(value, str))
+        # § one gjwywnjqq.a@vjsff
         try:
-            duration = parse_duration(dt)
-            if isinstance(duration, Duration):
-                raise ParseException(
-                    "The ISO 8601 duration provided can not contain years or months"
+            # The text form of a relativedelta fails on a number that no float holds.
+            calendar_units = f"expected type {clazz} at {path_to_str(path)}, the duration can not contain years or months, got {value!r}"
+            if isinstance(value, relativedelta):
+                # § one syv390wdh@fp293
+                if value.years or value.months:
+                    # § n5qb359q3.g@tbx67
+                    raise ParseException(calendar_units)
+                return timedelta(
+                    days=value.days,
+                    hours=value.hours,
+                    minutes=value.minutes,
+                    seconds=value.seconds,
+                    microseconds=value.microseconds,
                 )
-            return duration
-        except ValueError as e:
+            # § one gjwywnjqq.b@cvt35
+            dt = __parse_type(value, clazz, path, isinstance(value, str))
+            duration = parse_duration(dt)
+        except (ValueError, OverflowError) as e:
+            # § n5qb359q3.g@9wna6
             raise ParseException(
                 f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
             )
+        # § one syv390wdh@y8jtr
+        if isinstance(duration, Duration):
+            # § n5qb359q3.g@krjpp
+            raise ParseException(calendar_units)
+        return duration
 
     if clazz is bytes:
+        # § jtrwqnx3s.c@mhaa9
         if isinstance(value, bytes):
             return value
         if isinstance(value, str):
-            return value.encode()
-        raise TypeConfigException(
-            f"expected type {clazz} at {path_to_str(path)}, got {type(value)}"
-        )
+            try:
+                return value.encode()
+            except ValueError as e:
+                # § n5qb359q3.g@gg3gb
+                raise ParseException(
+                    f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
+                )
+        return __parse_type(value, clazz, path, False)
 
     if clazz is UUID:
+        # § jtrwqnx3s.b@9w9k2
         if isinstance(value, UUID):
             return value
         if isinstance(value, str):
             try:
                 return UUID(value)
             except ValueError as e:
+                # § n5qb359q3.g@sftcj
                 raise ParseException(
                     f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
                 )
-        raise TypeConfigException(
-            f"expected type {clazz} at {path_to_str(path)}, got {type(value)}"
-        )
+        return __parse_type(value, clazz, path, False)
 
     if clazz is relativedelta:
+        # § gjwywnjqq@afrxr
+        # § one syv390wdh@9v6bx
         if isinstance(value, relativedelta):
             return value
-        dt = __parse_type(value, clazz, path, isinstance(value, str))
-        try:
-            duration = parse_duration(dt)
-        except ValueError as e:
-            raise ParseException(
-                f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
-            )
+        if isinstance(value, timedelta):
+            duration = value
+        else:
+            # § one gjwywnjqq.b@zxk7f
+            dt = __parse_type(value, clazz, path, isinstance(value, str))
+            # § one gjwywnjqq.a@fe79f
+            try:
+                duration = parse_duration(dt)
+            except (ValueError, OverflowError) as e:
+                # § n5qb359q3.g@exwy0
+                raise ParseException(
+                    f"expected type {clazz} at {path_to_str(path)}, cannot parse due to {e}"
+                )
         if isinstance(duration, Duration):
+            # § one syv390wdh.a@42wkj
+            if any(n != int(n) for n in (duration.years, duration.months)):
+                # § n5qb359q3.g@6wyjh
+                raise ParseException(
+                    f"expected type {clazz} at {path_to_str(path)}, years and months must be whole numbers, got {value!r}"
+                )
             extra = duration.tdelta
+            # § one syv390wdh@9ycxb
             return relativedelta(
-                years=int(duration.years or 0),
-                months=int(duration.months or 0),
+                years=int(duration.years),
+                months=int(duration.months),
                 days=extra.days,
                 seconds=extra.seconds,
                 microseconds=extra.microseconds,
@@ -574,100 +1120,151 @@ def __parse(value: any, clazz: type, path: str, strict: bool, ignore_unexpected:
             microseconds=duration.microseconds,
         )
 
-    child_failures = []
-    child_successes = []
     if not isinstance(clazz, type) or not isclass(clazz):
-        raise TypeConfigException(
-            f"expected type {clazz} at {path_to_str(path)}, got {type(value)}"
-        )
+        # § bzb4axdr8@brt8m
+        return __parse_type(value, clazz, path, False)
+    # § one cw5wwagxy.a@vcegt
     if not _is_mapping(value):
-        raise TypeConfigException(
-            f"expected type {clazz} at {path_to_str(path)}, got {type(value)}"
-        )
+        return __parse_type(value, clazz, path, False)
+    levels = _dataclass_children(clazz)
     subtype = value.get("_type", None)
-    for child_clazz in sorted(clazz.__subclasses__(), key=lambda c: c.__name__):
-        if is_dataclass(child_clazz) and (
-            subtype is None
-            or f"{child_clazz.__module__}.{child_clazz.__name__}".endswith(subtype)
-        ):
+    # § one gvq8v43gc.c@k7rg3
+    if subtype is not None and subtype != "":
+        # § gvq8v43gc@1he92
+        levels = [[c for c in level if _is_named(c, subtype)] for level in levels]
+        if not any(levels):
+            # § gvq8v43gc.b@mqjmj
+            raise TypeConfigException(
+                f"expected type {clazz} at {path_to_str(path)}, no subclass is named {subtype!r}"
+            )
+
+    ignore_flags = (False, True) if ignore_unexpected else (False,)
+    child_failures = {}
+    child_successes = []
+    # § one cw5wwagxy.b@cvs19
+    for ignore_flag, level in product(ignore_flags, levels):
+        # § one cw5wwagxy@qbr1z
+        for child_clazz in level:
+            # § one cw5wwagxy.d@vv2je, svmphfmwn.a@frn4s, jkkcpx44y@730db
             try:
                 child_successes.append(
                     (
                         child_clazz,
-                        __parse(value, child_clazz, path, strict, ignore_unexpected),
+                        __parse(value, child_clazz, path, strict, ignore_flag),
                     )
                 )
-            except (
-                TypeConfigException,
-                MalformedConfigException,
-                UnexpectedKeysException,
-                AmbiguousSubclassException,
-            ) as e:
-                child_failures.append(e)
+            except _REFUSALS as e:
+                child_failures[child_clazz] = e
+        # § one cw5wwagxy.e@ygbkr
+        if child_successes:
+            break
 
     if len(child_successes) == 1:
+        # § cw5wwagxy@6vd86
         return child_successes[0][1]
     elif len(child_successes) > 1:
+        # § svmphfmwn@85zcs
         matching_classes = "\n- ".join(x[0].__name__ for x in child_successes)
+        # § one n5qb359q3.e@jqzmr
         raise AmbiguousSubclassException(
             f"""multiple subtypes of {clazz} matched at {path_to_str(path)}, use '_type' to disambiguate:\n- {matching_classes}"""
         )
 
     # no need to check length; false if empty
     if child_failures:
-        failures = "\n- ".join([str(c) for c in child_failures])
+        # § cw5wwagxy.c@wryng
+        failures = "\n- ".join(map(str, child_failures.values()))
+        # § one n5qb359q3.b@f853q
         raise TypeConfigException(
             f"expected type {clazz} at {path_to_str(path)}, failed subclasses:\n- {failures}"
         )
 
-    raise TypeConfigException(
-        f"expected type {clazz} at {path_to_str(path)}, got {type(value)}"
-    )
+    # § one n5qb359q3@79k7k
+    return __parse_type(value, clazz, path, False)
 
 
-def _hocon_safe_keys(value: object) -> bool:
-    if isinstance(value, (ConfigTree, dict)):
-        for k, v in value.items():
-            if not isinstance(k, str) or not _HOCON_BARE_KEY.fullmatch(k):
-                return False
-            if not _hocon_safe_keys(v):
-                return False
-        return True
-    if isinstance(value, (list, tuple, ConfigList)):
-        return all(_hocon_safe_keys(v) for v in value)
-    return True
+# silcrow:functional
+def _reads_back(text: str, tree: object) -> bool:
+    # § vrzeva34k@k6s9b
+    try:
+        return _parse_hocon(text) == tree
+    except (ParseException, pyparsing.ParseBaseException, *_HOCON_ERRORS):
+        return False
 
 
-def __generate(value: object, path: str):
+def _absent_is_none(f: dataclasses.Field, ftype: Any) -> bool:
+    # § csmn0mg07.a@8pxyb
+    if f.default_factory is not MISSING:
+        return f.default_factory() is None
+    if f.default is not MISSING:
+        return f.default is None
+    return is_optional(ftype)
+
+
+def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
+    # § zhqjzbth0@pb0hy
     if is_dataclass(value) and not isinstance(value, type):
         tree = {}
+        name = _type_name(type(value), kinds)
+        # § one hryhec8mm.c@ve3hq
+        if name is not None and not _has_type_field(type(value)):
+            tree["_type"] = name
+        hints = _type_hints(type(value))
+        # § one csmn0mg07@remt0
         for f in fields(value):
             if not f.init:
                 continue
             item = getattr(value, f.name)
-            if item is None:
+            ftype = hints.get(f.name, f.type)
+            # § one csmn0mg07.b@73bd8
+            if item is None and _absent_is_none(f, ftype):
                 continue
-            tree[f.name] = __generate(item, f"{path}.{f.name}")
-        return ConfigTree(tree)
+            tree[f.name] = __generate(item, f"{path}.{f.name}", out, _kinds(ftype))
+        return tree
 
     if isinstance(value, dict):
-        tree = {k: __generate(v, f"{path}.{k}") for k, v in value.items()}
-        if any(
-            not isinstance(k, str) or not _HOCON_BARE_KEY.fullmatch(k) for k in tree
-        ):
-            return tree
-        return ConfigTree(tree)
+        tree = {}
+        texts = set()
+        for k, v in value.items():
+            # § one kphmn82k8.f@f5dc4
+            text = _key_text(k, path)
+            if text in texts:
+                # § vrzeva34k.e@cx47y
+                raise ParseException(
+                    f"two keys have the text form {text!r} at {path_to_str(path)}"
+                )
+            if out == "properties" and "." in text:
+                # § vrzeva34k.b@988xp
+                raise ParseException(
+                    f"properties cannot encode dict keys that contain '.', got {text!r} at {path_to_str(path)}"
+                )
+            texts.add(text)
+            # § one kphmn82k8.g@sj73e
+            key = k if out == "yaml" and type(k) in _YAML_KEYS else text
+            tree[key] = __generate(v, f"{path}.{text}", out, _item_kinds(kinds, None))
+        return tree
 
     if isinstance(value, (list, tuple)):
-        tree = [__generate(e, f"{path}[]") for e in value]
-        return ConfigList(tree)
+        return [
+            __generate(e, f"{path}[]", out, _item_kinds(kinds, i))
+            for i, e in enumerate(value)
+        ]
 
-    if isinstance(value, Path):
+    # § kphmn82k8@q7yz8
+    if isinstance(value, PurePath):
+        # § kphmn82k8.e@kxf89
         return str(value)
 
     if isinstance(value, Enum):
-        return __generate(value.value, path)
+        # § kphmn82k8.c@05zkn
+        try:
+            # silcrow:skip
+            by_value = __parse(value.value, type(value), path, True, False) is value
+        except TypeConfigException:
+            by_value = False
+        return __generate(value.value if by_value else value.name, path, out)
 
+    # § kphmn82k8.a@gsvd0
     if isinstance(value, datetime):
         return value.isoformat()
 
@@ -676,220 +1273,384 @@ def __generate(value: object, path: str):
 
     if isinstance(value, date):
         return value.isoformat()
+    # § end kphmn82k8.a
 
     if isinstance(value, bytes):
+        # § kphmn82k8.d@0bgzk
         try:
             return value.decode("utf-8")
         except UnicodeDecodeError as e:
-            raise ParseException("bytes values must be valid UTF-8 to dump") from e
+            # § vrzeva34k.c@mj7rm
+            raise ParseException(
+                f"bytes that are not UTF-8 text at {path_to_str(path)}"
+            ) from e
 
     if isinstance(value, relativedelta):
-        return _relativedelta_iso(value)
+        return _relativedelta_iso(value, path)
 
     if isinstance(value, timedelta):
+        # § kphmn82k8.b@y1fcp
         return duration_isoformat(value)
 
     if isinstance(value, UUID):
+        # § kphmn82k8.e@sc96p
         return str(value)
+    # § end kphmn82k8
 
-    return value
+    if value is None and out in ("toml", "properties"):
+        # § vrzeva34k.a@whs78
+        kind = "list items" if path.endswith("[]") else "dict values"
+        # § one vrzeva34k.j@hj607
+        raise ParseException(f"{out} cannot encode null {kind} at {path_to_str(path)}")
+
+    if isinstance(value, set) and out == "yaml":
+        # PyYAML writes the items of a set itself.
+        try:
+            safe_dump(value)
+        except YAMLError as e:
+            # § vrzeva34k.f@65xpe
+            raise ParseException(
+                f"YAML cannot hold an item of the set at {path_to_str(path)}: {e}"
+            ) from e
+
+    # § one vrzeva34k.f@9c6z9
+    if value is None or isinstance(value, (bool, _OWN_TYPES.get(out, bool))):
+        return value
+
+    # A subclass is written as its base, since PyYAML refuses it.
+    if isinstance(value, str):
+        return str.__str__(value)
+
+    if isinstance(value, int):
+        return int(value)
+
+    if isinstance(value, float):
+        return float(value)
+
+    # § one vrzeva34k.f@df5ch
+    raise ParseException(f"cannot dump {type(value)} at {path_to_str(path)}")
 
 
-def __to_toml(value: object):
-    if isinstance(value, (ConfigTree, dict)):
-        out = {}
-        for k, v in value.items():
-            if v is None:
-                raise ParseException("TOML cannot encode null dict values")
-            converted = __to_toml(v)
-            out[str(k)] = converted
-        return out
-
-    if isinstance(value, (list, tuple, ConfigList)):
-        encoded = []
-        for v in value:
-            if v is None:
-                raise ParseException("TOML cannot encode null list items")
-            encoded.append(__to_toml(v))
-        return encoded
-
-    if isinstance(value, Path):
-        return str(value)
-
-    if isinstance(value, Enum):
-        return __to_toml(value.value)
-
-    if isinstance(value, relativedelta):
-        return _relativedelta_iso(value)
-
-    if isinstance(value, timedelta):
-        return duration_isoformat(value)
-
-    return value
+def _leaves(value: Any, keys: tuple = ()) -> Iterator[tuple[tuple, Any]]:
+    """Each value that holds no other, after the keys and the indexes that lead there."""
+    if isinstance(value, (dict, list)) and value:
+        for k, v in value.items() if isinstance(value, dict) else enumerate(value):
+            yield from _leaves(v, (*keys, k))
+    else:
+        yield keys, value
 
 
-def __to_properties(value: object, prefix: str = "") -> str:
-    lines: list[str] = []
+def _leaf_place(keys: tuple) -> str:
+    # § vrzeva34k.j@9pq7x
+    return path_to_str(
+        "".join("[]" if isinstance(key, int) else f".{key}" for key in keys)
+    )
 
-    def walk(v, p: str):
-        if v is None:
-            raise ParseException("properties cannot encode null values")
-        if isinstance(v, (dict, ConfigTree)):
-            if any(not isinstance(k, str) or "." in k for k in v):
-                raise ParseException(
-                    "properties cannot encode dict keys that contain '.'"
-                )
-            for k, item in v.items():
-                nxt = f"{p}.{k}" if p else str(k)
-                walk(item, nxt)
-            return
-        if isinstance(v, (list, tuple, ConfigList)):
-            if len(v) == 0:
-                lines.append(f"{p} = []")
-                return
-            for i, item in enumerate(v):
-                if item is None:
-                    raise ParseException("properties cannot encode null list items")
-                walk(item, f"{p}.{i}")
-            return
-        if isinstance(v, bool):
-            rendered = "true" if v else "false"
-        elif isinstance(v, (int, float)):
-            rendered = str(v)
-        else:
-            rendered = json.dumps(
-                v if isinstance(v, str) else str(v), ensure_ascii=False
+
+def __to_hocon(value: object) -> str:
+    # § zhqjzbth0.a@ane5w
+    try:
+        text = HOCONConverter.to_hocon(ConfigFactory.from_dict(value))
+        # A load reads a Decimal as a float.
+        if _reads_back(text, json.loads(json.dumps(value, default=float))):
+            return text
+    except IndexError:
+        # pyhocon has no empty key.
+        pass
+    for keys, leaf in _leaves(value):
+        # § vrzeva34k.i@sgsz9
+        number = isinstance(leaf, Decimal) and leaf.is_finite()
+        if number and Decimal(repr(float(leaf))) != leaf:
+            raise ParseException(
+                f"HOCON output needs JSON text, which cannot hold {leaf!r} whole at {_leaf_place(keys)}"
             )
-        lines.append(f"{p} = {rendered}")
-
-    walk(value, prefix)
-    return "\n".join(lines) + ("\n" if lines else "")
+    return json.dumps(value, indent=2, ensure_ascii=False, default=float) + "\n"
 
 
-def __env_vars_parse(prefix: str, obj: dict[str, Any]):
+def _indexed(value: object) -> object:
+    if isinstance(value, dict):
+        return {k: _indexed(v) for k, v in value.items()}
+    if isinstance(value, list) and value:
+        return {str(i): _indexed(v) for i, v in enumerate(value)}
+    if isinstance(value, Decimal):
+        return str(value)
+    return value
+
+
+def _property(keys: tuple, leaf: Any) -> str:
+    # § rfpwp7tqc@7gdzz
+    if isinstance(leaf, bool):
+        text = str(leaf).lower()
+    elif isinstance(leaf, (int, float, dict, list)):
+        text = str(leaf)
+    else:
+        text = json.dumps(str(leaf), ensure_ascii=False)
+    return f"{'.'.join(map(str, keys))} = {text}\n"
+
+
+def __to_properties(value: object) -> str:
+    leaves = [] if value == {} else list(_leaves(value))
+    text = "".join(_property(keys, leaf) for keys, leaf in leaves)
+    # § one vrzeva34k.b@4h04p
+    if _reads_back(text, _indexed(value)):
+        return text
+    place = ()
+    for keys, leaf in leaves:
+        tree = _indexed(leaf)
+        for key in reversed(keys):
+            tree = {str(key): tree}
+        if not _reads_back(_property(keys, leaf), tree):
+            place = keys
+            break
+    raise ParseException(
+        f"properties cannot encode a key or a value that would not read back the same at {_leaf_place(place)}"
+    )
+
+
+def _shape(value: Any) -> str:
+    # § b70k7h571.a@23amc
+    if isinstance(value, dict):
+        return "an object"
+    if isinstance(value, (list, tuple)):
+        return "a list"
+    return "a plain value"
+
+
+def _flat_name(name: str) -> str:
+    # § one vtfkg2srx@2kess
+    name = name.lower()
+    # Two underscores at the end announce a nested config as one does.
+    return name[:-1] if name.endswith("__") and name[-3:] != "___" else name
+
+
+def __names_parse(names: list[tuple[str, str, str, int]]):
+    """Read names, each with its text, its label and its rank: the highest counts."""
     ret = {}
+    # The rank and the label of the name that gave each value, each list under the key
+    # None too, and whether it gave the value itself or a part of it.
+    givers = {}
 
     def _key(focus, key):
+        # § xpr80p7gs.a@r60q9
         if isinstance(focus, list):
             return key
         return str(key) if isinstance(key, int) else key
 
-    def set_lens(p, focus, v):
-        if not p or p[0] == "":
-            raise ParseException("env/cli key is empty")
+    def give(focus, key, v, giver):
+        givers[id(focus), key] = giver
+        if isinstance(v, (dict, list)):
+            givers[id(v), None] = giver
+            for k, item in v.items() if isinstance(v, dict) else enumerate(v):
+                give(v, k, item, giver)
 
-        key = _key(focus, p[0])
+    def append(focus, index, v, label):
+        if not isinstance(index, int):
+            # § g9wsj5dx8.h@pazzy
+            raise EnvListFormatException(
+                f"{label} gives the key {index!r} to a list, which takes indexes"
+            )
+        if index != len(focus):
+            # § g9wsj5dx8.g@axafs
+            raise EnvListOrderException(
+                f"{label} gives the index {index} to a list that expects {len(focus)}"
+            )
+        focus.append(v)
 
-        # value
-        if len(p) == 1:
-            # []x
+    def put(focus, key, v, giver):
+        rank, label, _ = giver
+        if not _has_index(focus, key):
             if isinstance(focus, list):
-                if not isinstance(p[0], int):
-                    raise EnvListFormatException
-                if p[0] != len(focus):
-                    raise EnvListOrderException
-                focus.append(v)
-            # {}x
+                append(focus, key, v, label)
             else:
                 focus[key] = v
+            give(focus, key, v, giver)
+        elif _shape(focus[key]) != _shape(v):
+            # § b70k7h571@gaktx
+            raise ParseException(
+                f"{label} makes {key!r} {_shape(v)}, and it already is {_shape(focus[key])}"
+            )
+        else:
+            prior, prior_label, whole = givers[id(focus), key]
+            if rank == prior or not (whole or isinstance(v, dict)):
+                # § qwqkb130c.b@j82rt
+                raise ParseException(f"{prior_label} and {label} give the same key")
+            if isinstance(v, dict):
+                # § qwqkb130c.c@sy8ct
+                for k, item in v.items():
+                    put(focus[key], k, item, giver)
+            elif rank > prior:
+                # § qwqkb130c@x6dfn
+                focus[key] = v
+                give(focus, key, v, giver)
+
+    def set_lens(p, focus, v, giver):
+        rank, label, _ = giver
+        opener = (rank, label, False)
+        key = _key(focus, p[0])
+        after = p[1] if len(p) > 1 else None
+
+        # A word right after an index is a mistake, which the list refuses below.
+        word = isinstance(after, str) and after != ""
+        if isinstance(focus, list) and isinstance(key, int) and not word:
+            # § qwqkb130c.e@bm89a
+            list_rank, _, whole = givers[id(focus), None]
+            if whole and list_rank > rank:
+                return
+
+        # list (only if the focus/value is already a list or if it starts with element 0)
+        # § one g9wsj5dx8.b@yh7w3
+        parent_is_list = _has_index(focus, key) and isinstance(focus[key], list)
+        # § one g9wsj5dx8.c@ajkqs
+        is_index = isinstance(after, int) and (after == 0 or parent_is_list)
+
+        # compose path
+        if after and not is_index:
+            # § one xpr80p7gs@r3gaq
+            return set_lens([f"{p[0]}_{after}", *p[2:]], focus, v, giver)
+
+        # value
+        if after is None:
+            put(focus, key, v, giver)
             return
 
         # dict
-        if p[1] == "":
+        if after == "":
+            # § xpr80p7gs@2fntm
+            # []{x} and {}{x}
             if not _has_index(focus, key):
-                # []{x}
-                if isinstance(focus, list):
-                    if p[0] != len(focus):
-                        raise EnvListOrderException
-                    focus.append({})
-                # {}{x}
-                else:
-                    focus[key] = {}
+                # § g9wsj5dx8.e@atgrp
+                put(focus, key, {}, opener)
             elif not isinstance(focus[key], (dict, list)):
+                # § b70k7h571@d268s
                 raise ParseException(
-                    f"cannot nest under {key!r}: existing value is {type(focus[key])}"
+                    f"{label} cannot nest under {key!r}, which is {_shape(focus[key])}"
                 )
+            return set_lens(p[2:], focus[key], v, giver)
 
-            if len(p) == 2:
-                focus[key] = v
-                return
-            return set_lens(p[2:], focus[key], v)
-
-        # list (only if the focus/value is already a list or if it starts with element 0)
-        parent_is_list = _has_index(focus, key) and isinstance(focus[key], list)
-        if isinstance(p[1], int) and (p[1] == 0 or parent_is_list):
-            if _has_index(focus, key) and not isinstance(focus[key], list):
-                raise ParseException(
-                    f"cannot nest under {key!r}: existing value is {type(focus[key])}"
-                )
-            if not _has_index(focus, key):
-                # [][x]
-                if isinstance(focus, list):
-                    if p[0] != len(focus):
-                        raise EnvListOrderException
-                    focus.append([])
-                # {}[x]
-                else:
-                    focus[key] = []
-
-            return set_lens(p[1:], focus[key], v)
-
-        # compose path
-        return set_lens([f"{p[0]}_{p[1]}"] + p[2:], focus, v)
+        # [][x] and {}[x]
+        # § one g9wsj5dx8.a@9wgwc
+        if not _has_index(focus, key):
+            # § g9wsj5dx8.e@78rv8
+            put(focus, key, [], opener)
+        elif not parent_is_list:
+            # § b70k7h571@19w73
+            raise ParseException(
+                f"{label} cannot nest under {key!r}, which is {_shape(focus[key])}"
+            )
+        # § one g9wsj5dx8@3jg48
+        return set_lens(p[1:], focus[key], v, giver)
 
     def int_or_string(v):
+        # § g9wsj5dx8.d@bafz9
         if v.isascii() and v.isdigit() and (len(v) == 1 or not v.startswith("0")):
             return int(v)
         return v
 
-    if not prefix.endswith("_") and prefix != "":
-        prefix = f"{prefix}_"
-
     def _env_sort_key(k: str):
+        # § g9wsj5dx8.f@hqjpt
         return tuple(
-            int(part) if part.isdigit() else part for part in _ENV_KEY_PARTS.split(k)
+            int(part) if part.isdecimal() else part for part in _ENV_KEY_PARTS.split(k)
         )
 
-    for k, v in sorted(obj.items(), key=lambda x: _env_sort_key(x[0])):
-        if k.startswith(prefix):
-            if k.endswith("_"):
-                try:
-                    v = ConfigFactory.parse_string(v)
-                except (pyparsing.ParseBaseException, ConfigException) as e:
-                    raise ParseException(
-                        f"env var {k} ends with `_` and expects a nested config, got: {e}"
-                    ) from e
-                k = k[:-1]
+    # § one qwqkb130c.a@hj8qj
+    for name, v, label, rank in sorted(names, key=lambda x: _env_sort_key(x[0])):
+        if name.endswith("_"):
+            # § gs5et5wak@awca8
+            try:
+                # § one gs5et5wak.a@dh5pd
+                v = _parse_hocon(v)
+            except (ParseException, pyparsing.ParseBaseException, *_HOCON_ERRORS) as e:
+                # § gs5et5wak.b@fq7ns
+                raise ParseException(
+                    f"{label} ends with `{label[-1]}` and expects a nested config, got: {e}"
+                ) from e
+            name = name[:-1]
 
-            rest = k[len(prefix) :].lower()
-            path = [int_or_string(e) for e in rest.split("_")]
-            if not rest or path[0] == "":
-                raise ParseException("env/cli key is empty")
-            set_lens(path, ret, v)
+        # The added underscores make three in a row of an empty first or last part too.
+        if "___" in f"__{name}_":
+            # § xpr80p7gs.b@7tnx3
+            raise ParseException(f"{label} has an empty key")
+
+        # § one xpr80p7gs@j2ncn
+        path = [int_or_string(e) for e in name.split("_")]
+        # silcrow:skip
+        set_lens(path, ret, v, (rank, label, True))
 
     return ret
 
 
+def __env_vars_parse(prefix: str, obj: dict[str, str]):
+    unprefixed = prefix == UNPREFIXED
+    if unprefixed:
+        # § br20pb9cj@xdaf1
+        prefix = ""
+    elif not prefix.endswith("_") and prefix != "":
+        # § cxt66n395.a@gvca8
+        prefix = f"{prefix}_"
+
+    names = {}
+    # Capitals sort first, so HTTP_PROXY comes before http_proxy.
+    # § one cxt66n395@bvdj1
+    for k in sorted(k for k in obj if k.startswith(prefix)):
+        name = _flat_name(k[len(prefix) :])
+        if unprefixed and _NO_ENV_NAME.search(name):
+            # § br20pb9cj.a@0kwmj
+            continue
+        if unprefixed and names.get(name) == k.upper():
+            # § br20pb9cj.b@8ktbg
+            continue
+        if name in names:
+            # § qwqkb130c.b@kjsg0
+            raise ParseException(
+                f"env var {names[name]} and env var {k} give the same key"
+            )
+        names[name] = k
+    entries = []
+    for name, k in names.items():
+        # A name that goes on inside another is longer, and two names of one item differ
+        # by a doubled underscore alone.
+        # § one qwqkb130c.a@2mrvy
+        rank = len(name.replace("__", "_"))
+        # § one ky5cfc0qb.c@m72vb
+        entries.append((name, obj[k], f"env var {k}", rank))
+    # silcrow:skip
+    return __names_parse(entries)
+
+
 def path_to_str(path: str) -> str:
+    # § ky5cfc0qb.d@196p5
     return path if len(path) > 0 else "root"
 
 
 def __cli_parse(argv: list[str]):
-    kvs = {}
+    names = {}
     i = 0
 
+    # § one h6bk22erb.b@pqdw0
     if argv and not argv[0].startswith("--"):
+        # § h6bk22erb.a@371j1
         i += 1
 
+    # § h6bk22erb@8n1er
     while i < len(argv):
         curr = argv[i]
         if not curr.startswith("--"):
+            # § h6bk22erb.c@gz2gy
             raise ParseException(f"cli argument {curr} is misplaced")
 
         if i + 1 == len(argv):
-            raise ParseException("last argument is missing")
+            # § h6bk22erb.c@s7632
+            raise ParseException(f"cli argument {curr} has no value")
 
-        kvs[curr[2:].replace("-", "_")] = argv[i + 1]
+        name = _flat_name(curr[2:].replace("-", "_"))
+        # § one ky5cfc0qb.c@xa4yw
+        label = f"cli argument {curr}"
+        # The name takes the place of its last value.
+        # § one qwqkb130c.d@yw8et
+        names.pop(name, None)
+        # § one qwqkb130c@xc073
+        names[name] = (name, argv[i + 1], label, i)
         i += 2
 
-    return __env_vars_parse("", kvs)
+    # silcrow:skip
+    return __names_parse(list(names.values()))

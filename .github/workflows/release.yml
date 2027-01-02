@@ -5,12 +5,12 @@ on:
     branches:
       - main
   workflow_dispatch:
+    # § bdb008m2v.e@dxr04
     inputs:
       tag:
         description: Git tag to publish to PyPI
         required: true
         type: string
-        default: dataconf-v4.0.0
 
 permissions:
   contents: write
@@ -19,32 +19,42 @@ permissions:
   attestations: write
 
 jobs:
+  # § bdb008m2v@mn4pe
   release-please:
+    # § bdb008m2v.a@ch0j2
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+    # § one bdb008m2v.b@z7wat
     steps:
+      # § one j3fw7bh4j@ehg52
       - uses: googleapis/release-please-action@v5
         id: release
 
   publish:
     needs: release-please
+    # § one bdb008m2v.c@yf8zc
     if: always() && (github.event_name == 'workflow_dispatch' || needs.release-please.outputs.release_created == 'true')
     runs-on: ubuntu-24.04
     environment: pypi
     permissions:
+      # § one cwx3g1f6s@y0v3m
       id-token: write
       contents: read
       attestations: write
+    # § one bdb008m2v.d@ja7zx
     steps:
       - uses: actions/checkout@v7
         with:
+          # § one bdb008m2v.e@d424f
           ref: ${{ github.event.inputs.tag || needs.release-please.outputs.tag_name }}
       - uses: astral-sh/setup-uv@v10.4.2
       - run: uv build
+      # § one xq9rcgjgn@vxz0e
       - uses: actions/attest-build-provenance@v4
         with:
           subject-path: "dist/*"
+      # § one cwx3g1f6s.a@e10g3
       - run: uv publish --trusted-publishing always

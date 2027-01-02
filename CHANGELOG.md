@@ -1,8 +1,4 @@
-## v3.7.1 (2026-11-15)
-
-### Feat
-
-- drop python 3.9, add 3.15, and guard empty cli argv (#267)
+# Changelog
 
 ## [4.0.1](https://github.com/zifeo/dataconf/compare/dataconf-v4.0.0...dataconf-v4.0.1) (2027-01-01)
 
@@ -74,6 +70,12 @@
 ### Miscellaneous Chores
 
 * update pyparsing and pyhocon ([#145](https://github.com/zifeo/dataconf/issues/145)) ([e28e1bf](https://github.com/zifeo/dataconf/commit/e28e1bf5cfe73ecb6aa918da46c494af95dac44f))
+
+## v3.7.1 (2026-11-15)
+
+### Feat
+
+- drop python 3.9, add 3.15, and guard empty cli argv (#267)
 
 ## v3.7.0 (2026-08-20)
 

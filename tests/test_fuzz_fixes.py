@@ -1,24 +1,31 @@
 import json
+import math
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Mapping
 from dataclasses import InitVar
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import make_dataclass
 from datetime import UTC
 from datetime import date
 from datetime import datetime
 from datetime import time
 from datetime import timedelta
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
+from pathlib import PurePosixPath
+from typing import Any
 from typing import Final
 from typing import Literal
 from typing import NewType
 from uuid import UUID
 
 import pytest
+from dateutil.relativedelta import MO
 from dateutil.relativedelta import relativedelta
 from pyhocon import ConfigFactory
 from pytest_httpserver import HTTPServer
@@ -34,7 +41,11 @@ from dataconf.main import parse
 from dataconf.utils import __cli_parse as cli_parse
 from dataconf.utils import __env_vars_parse as env_parse
 from tests.conftest import file_handler
+from tests.test_parse import Base
+from tests.test_parse import First
 from tests.test_parse import InputType
+from tests.test_parse import Leaf
+from tests.test_parse import Second
 from tests.test_parse import StringImpl
 
 UserId = NewType("UserId", int)
@@ -186,6 +197,8 @@ class TestFuzzFixes:
 
         got = dataconf.dict({"a": "x"}, A)
         assert got.a == "x"
+        assert got.x == 0
+        assert dataconf.dict({"a": "x", "x": 1}, A).x == 1
 
     def test_union_dataclasses(self) -> None:
         @dataclass
@@ -254,8 +267,26 @@ class TestFuzzFixes:
         class A:
             a: str
 
-        with pytest.raises(ParseException):
+        with pytest.raises(ParseException, match="hocon, yaml, json, properties, toml"):
             dumps(A(a="x"), out="xml")
+        with pytest.raises(ParseException, match="out format"):
+            dumps(A(a={1j}), out="")
+        for out in (9, None, b"json", ["json"], 1.5):
+            with pytest.raises(ParseException, match="hocon, yaml, json"):
+                dumps(A(a="x"), out=out)
+
+    def test_dump_format_in_any_case(self) -> None:
+        original = Simple(hello="bonjour", foo=["bar"])
+        assert dumps(original, out="JSON") == dumps(original, out="json")
+
+    def test_dump_format_by_constant(self, tmp_path: Path) -> None:
+        original = Simple(hello="bonjour", foo=["bar"])
+        for name in ("hocon", "yaml", "toml"):
+            constant = getattr(dataconf, name.upper())
+            assert dumps(original, out=constant) == dumps(original, out=name)
+        path = tmp_path / "conf.yaml"
+        dataconf.dump(path, original, out=dataconf.YAML)
+        assert dataconf.load(path, Simple) == original
 
     def test_empty_multi(self) -> None:
         @dataclass
@@ -452,13 +483,15 @@ class TestFuzzFixes:
         assert dataconf.dict({"u": 7}, A).u == 7
 
     def test_env_scalar_then_index(self) -> None:
-        with pytest.raises(ParseException):
+        with pytest.raises(ParseException, match="P_A_0 "):
             env_parse("P", {"P_A": "hello", "P_A_0": "world"})
 
     def test_empty_env_and_cli_key(self) -> None:
-        with pytest.raises(ParseException, match="empty"):
+        with pytest.raises(ParseException, match="EMP_ .*empty"):
             env_parse("EMP", {"EMP_": "{}"})
-        with pytest.raises(ParseException, match="empty"):
+        with pytest.raises(ParseException, match="P_A___B .*empty"):
+            env_parse("P", {"P_A___B": "1"})
+        with pytest.raises(ParseException, match="-- .*empty"):
             cli_parse(["--", "x"])
 
     def test_env_int_dict_keys_are_strings(self) -> None:
@@ -581,3 +614,338 @@ class TestFuzzFixes:
 
         with pytest.raises(UnexpectedKeysException):
             dataconf.dict({"extra": "x", "nope": 1}, A)
+
+
+class Swapped(Enum):
+    A = "B"
+    B = "A"
+    EMPTY = None
+    PAIR = (1, 2)
+    HALF = 0.5
+    PLAIN = "plain"
+
+
+@dataclass
+class Defaults:
+    required: str | None
+    none: str | None = None
+    text: str | None = "x"
+    built: list[str] | None = field(default_factory=lambda: ["x"])
+
+
+NO_NULL = ["toml", "properties"]
+WITH_NULL = ["hocon", "json", "yaml"]
+FORMATS = WITH_NULL + NO_NULL
+
+
+def through(value: object, clazz: Any, out: str) -> Any:
+    return loads(dumps(value, out=out), clazz, loader=out)
+
+
+class TestDump:
+    @pytest.mark.parametrize("out", FORMATS)
+    def test_null_that_absence_gives_is_left_out(self, out: str) -> None:
+        original = Defaults(required=None)
+        text = dumps(original, out=out)
+        assert "required" not in text
+        assert "none" not in text
+        assert loads(text, Defaults, loader=out) == original
+
+    @pytest.mark.parametrize("name", ["text", "built"])
+    def test_null_over_another_default(self, name: str) -> None:
+        original = Defaults(**{"required": "a", name: None})
+        for out in WITH_NULL:
+            assert through(original, Defaults, out) == original
+        for out in NO_NULL:
+            with pytest.raises(ParseException, match=f"null.*{name}"):
+                dumps(original, out=out)
+
+    @pytest.mark.parametrize(
+        "value", [["a", ""], "\x01", math.inf, 'line\n"""quoted"""']
+    )
+    def test_hocon_reads_back(self, value: Any) -> None:
+        assert through({"v": value}, dict[str, Any], "hocon") == {"v": value}
+
+    def test_hocon_reads_back_nan(self) -> None:
+        got = through({"v": math.nan}, dict[str, float], "hocon")
+        assert math.isnan(got["v"])
+
+    def test_hocon_stays_hocon_where_it_reads_back(self) -> None:
+        assert dumps({"v": 1, "s": "a=${b}"}, out="hocon") == 'v = 1\ns = "a=${b}"'
+
+    def test_properties_empty_object(self) -> None:
+        for value in ({}, [{"a": 1}, {}]):
+            assert through({"v": value}, dict[str, Any], "properties") == {
+                "v": value if value == {} else {"0": {"a": 1}, "1": {}}
+            }
+
+    @pytest.mark.parametrize("value", [{"a=b": 1}, {"v": math.inf}, {"v": "\x01"}])
+    def test_properties_refuse_what_does_not_read_back(self, value: Any) -> None:
+        with pytest.raises(ParseException):
+            dumps(value, out="properties")
+
+    @pytest.mark.parametrize(
+        "out,value,place",
+        [
+            ("json", {"a": [b"\xff"]}, ".a[]"),
+            ("json", {"a": {b"\xff": 1}}, ".a"),
+            ("toml", {"a": {"b": [1, None]}}, ".a.b[]"),
+            ("toml", {"a": [{"b": None}]}, ".a[].b"),
+            ("properties", {"a": {"b": [1, None]}}, ".a.b[]"),
+            ("properties", {"a": [{"b": None}]}, ".a[].b"),
+            ("properties", {"a": {"b.c": 1}}, ".a"),
+            ("properties", {"n": 1, "a": [{"b": math.inf}]}, ".a[].b"),
+            ("properties", {"n": 1, "a": {"b:c": 1}}, ".a.b:c"),
+            ("properties", 1, "root"),
+            ("hocon", {"n": "\x01", "a": [Decimal("1E+400")]}, ".a[]"),
+            ("yaml", {"a": [{1j}]}, ".a[]"),
+        ],
+    )
+    def test_refusal_names_the_place(self, out: str, value: Any, place: str) -> None:
+        with pytest.raises(ParseException, match=re.escape(f" at {place}") + "(,|:|$)"):
+            dumps(value, out=out)
+
+    @pytest.mark.parametrize("out", FORMATS)
+    @pytest.mark.parametrize("member", list(Swapped))
+    def test_enum_member(self, out: str, member: Swapped) -> None:
+        assert through({"v": member}, dict[str, Swapped], out) == {"v": member}
+
+    def test_enum_member_is_written_by_value(self) -> None:
+        assert dumps({"v": Swapped.PLAIN}, out="json") == '{\n  "v": "plain"\n}\n'
+
+    @pytest.mark.parametrize("out", FORMATS)
+    @pytest.mark.parametrize(
+        "value",
+        [
+            relativedelta(months=1, days=-1),
+            relativedelta(day=1),
+            relativedelta(weekday=MO),
+            relativedelta(leapdays=1),
+            1j,
+        ],
+    )
+    def test_value_without_text_form(self, out: str, value: Any) -> None:
+        with pytest.raises(ParseException, match=r"at \.v"):
+            dumps({"v": value}, out=out)
+
+    def test_types_that_some_formats_hold(self) -> None:
+        for value, held in (
+            ({1}, {"yaml": "v: !!set\n  1: null\n"}),
+            (
+                Decimal("0.10"),
+                {
+                    "hocon": "v = 0.10",
+                    "toml": "v = 0.10\n",
+                    "properties": 'v = "0.10"\n',
+                },
+            ),
+        ):
+            for out in FORMATS:
+                if out in held:
+                    assert dumps({"v": value}, out=out) == held[out]
+                else:
+                    with pytest.raises(ParseException, match=r"at \.v"):
+                        dumps({"v": value}, out=out)
+        with pytest.raises(ParseException, match="set"):
+            dumps({"v": {1j}}, out="yaml")
+
+    def test_decimal_beside_text_that_needs_json(self) -> None:
+        value = {"v": Decimal("0.1"), "l": ["a", ""]}
+        assert through(value, Any, "hocon") == {"v": 0.1, "l": ["a", ""]}
+
+        for digits in ("0.1234567890123456789012345", "1E+400"):
+            assert dumps({"v": Decimal(digits)}, out="hocon") == f"v = {digits}"
+            with pytest.raises(ParseException, match="whole"):
+                dumps({"v": Decimal(digits), "l": ["a", ""]}, out="hocon")
+
+    @pytest.mark.parametrize("out", FORMATS)
+    def test_subclasses_are_written_as_their_base(self, out: str) -> None:
+        class Secret(str):
+            def __str__(self) -> str:
+                return "***"
+
+        class Count(int):
+            pass
+
+        class Ratio(float):
+            pass
+
+        value = {"s": Secret("a"), "n": Count(3), "r": Ratio(0.5), "b": True}
+        plain = {"s": "a", "n": 3, "r": 0.5, "b": True}
+        assert dumps(value, out=out) == dumps(plain, out=out)
+        path = {"p": PurePosixPath("/a")}
+        assert dumps(path, out=out) == dumps({"p": "/a"}, out=out)
+
+    @pytest.mark.parametrize("value", [[1, 2], None, "text"])
+    def test_toml_root_is_an_object(self, value: Any) -> None:
+        with pytest.raises(ParseException, match="root"):
+            dumps(value, out="toml")
+
+    @pytest.mark.parametrize("out", FORMATS)
+    def test_class_of_a_choice_loads_back(self, out: str) -> None:
+        for ftype, value in (
+            (Base, Second(1)),
+            (Base | None, Second(1)),
+            (First | Second, Second(1)),
+            (First | Second | None, First(1)),
+            (list[Base], [Second(1), First(1)]),
+            (list[First] | list[Second], [Second(1)]),
+            (dict[str, Base], {"k": Second(1)}),
+            (tuple[Base, First | Second], (First(1), Second(1))),
+            (tuple[Base, ...], (First(1), Second(1))),
+        ):
+            A = make_dataclass("A", [("v", ftype)])
+            assert through(A(value), A, out) == A(value)
+
+    def test_type_is_written_where_there_is_a_choice(self) -> None:
+        full = "tests.test_parse.First"
+        for ftype, value, names in (
+            (First, First(1), []),
+            (First | None, First(1), []),
+            (First | int, First(1), []),
+            (dict[str, int] | First, First(1), []),
+            (Any, First(1), []),
+            (tuple[First, Second], (First(1), Second(1)), []),
+            (First | Second, First(1), ["First"]),
+            (Base, First(1), [full]),
+            (Leaf | Base, Leaf(1), ["tests.test_parse.Leaf"]),
+            (Base | First, First(1), [full]),
+        ):
+            A = make_dataclass("A", [("v", ftype)])
+            text = dumps(A(value), out="json")
+            assert re.findall('"_type": "(.*)"', text) == names
+        assert "_type" not in dumps([First(1)], out="json")
+
+    def test_type_tells_two_classes_of_one_name_apart(self) -> None:
+        classes = [make_dataclass("Same", [("x", int)]) for _ in range(2)]
+        classes[0].__module__, classes[1].__module__ = "app.one", "app.two"
+        A = make_dataclass("A", [("v", classes[0] | classes[1])])
+        for clazz, name in zip(classes, ("one.Same", "two.Same")):
+            text = dumps(A(clazz(1)), out="json")
+            assert f'"_type": "{name}"' in text
+            assert type(loads(text, A).v) is clazz
+
+    def test_field_named_type_is_dumped_as_data(self) -> None:
+        fields = [("_type", str | None, None)]
+        One, Two = (make_dataclass(name, fields) for name in ("One", "Two"))
+        A = make_dataclass("A", [("v", One | Two)])
+        for value in ("text", None):
+            assert through(A(One(value)), A, "json") == A(One(value))
+
+    def test_failed_dump_leaves_the_file(self, tmp_path: Path) -> None:
+        path = tmp_path / "conf"
+        for out, value in (("toml", [1, None]), ("json", "\ud800")):
+            path.write_text("kept")
+            with pytest.raises(ParseException):
+                dataconf.dump(str(path), {"v": value}, out=out)
+            assert path.read_text() == "kept"
+
+    def test_text_that_utf8_cannot_hold(self, tmp_path: Path) -> None:
+        path = str(tmp_path / "conf")
+        for out in FORMATS:
+            if out == "yaml":
+                dataconf.dump(path, {"v": "\ud800"}, out=out)
+                assert dataconf.load(path, Any, loader=out) == {"v": "\ud800"}
+            else:
+                with pytest.raises(ParseException, match="UTF-8"):
+                    dataconf.dump(path, {"v": "\ud800"}, out=out)
+
+    @pytest.mark.parametrize("out", FORMATS)
+    def test_duration_keeps_its_length(self, out: str) -> None:
+        for value in (
+            relativedelta(years=-1, months=-2),
+            relativedelta(days=1, microseconds=3),
+            relativedelta(hours=-5),
+        ):
+            got = through({"v": value}, dict[str, relativedelta], out)["v"]
+            start = datetime(2001, 1, 1)
+            assert start + got == start + value
+
+    @pytest.mark.parametrize("out", FORMATS)
+    def test_keys_that_are_not_text(self, out: str) -> None:
+        assert through({1: 2, None: 4}, dict[str, int], out) == {"1": 2, "None": 4}
+        with pytest.raises(ParseException, match="'1'"):
+            dumps({1: 1, "1": 2}, out=out)
+
+    def test_yaml_keeps_its_own_keys(self) -> None:
+        value = {2: 1, True: 1, None: 1, date(2000, 1, 1): 1}
+        text = "2: 1\ntrue: 1\nnull: 1\n2000-01-01: 1\n"
+        assert dumps(value, out="yaml") == text
+        assert through(value, dict[str, int], "yaml") == {str(k): 1 for k in value}
+        assert dumps({UUID(int=0): 1}, out="yaml") == f"{UUID(int=0)}: 1\n"
+
+    def test_text_enum_key_keeps_its_text(self) -> None:
+        class Name(str, Enum):
+            A = "a"
+
+        for out in FORMATS:
+            assert through({Name.A: 1}, dict[str, int], out) == {"a": 1}
+
+    @pytest.mark.parametrize("out", FORMATS)
+    def test_keys_load_back(self, out: str) -> None:
+        class Mixed(Enum):
+            ONE = 1
+            TEXT = "1"
+            HALF = 0.5
+            PAIR = (1, 2)
+            NO = False
+
+        class Name(str, Enum):
+            A = "B"
+            B = "A"
+            C = "c"
+
+        for ftype, keys in {
+            int: [1, -2],
+            bool: [True, False],
+            Path: [Path("a/b")],
+            UUID: [UUID(int=1)],
+            bytes: [b"a"],
+            date: [date(2000, 1, 1)],
+            datetime: [datetime(2000, 1, 1, 20, tzinfo=UTC)],
+            time: [time(20, 1)],
+            timedelta: [timedelta(days=1, hours=2)],
+            relativedelta: [relativedelta(months=1)],
+            Color: list(Color),
+            Swapped: list(Swapped),
+            Mixed: list(Mixed),
+            Name: list(Name),
+        }.items():
+            original = {k: 1 for k in keys}
+            try:
+                text = dumps(original, out=out)
+            except ParseException:
+                assert out == "properties"
+                continue
+            assert loads(text, dict[ftype, int], loader=out) == original
+
+    @pytest.mark.parametrize("out", WITH_NULL + ["toml"])
+    def test_key_with_a_sign_loads_back(self, out: str) -> None:
+        original = {"a.b": 1, "a": 2, 'q"q': 3, "$x": 4, "a b": 5, "é": 6}
+        assert through(original, dict[str, int], out) == original
+
+    def test_encoding_does_not_follow_the_locale(self, tmp_path: Path) -> None:
+        source = tmp_path / "source.yaml"
+        source.write_bytes("hello: é\nfoo: [x]\n".encode())
+        script = (
+            "import sys, dataconf\n"
+            "from tests.test_fuzz_fixes import Simple, FORMATS\n"
+            "folder = sys.argv[1]\n"
+            "original = Simple(hello='\\u00e9', foo=['x'])\n"
+            "assert dataconf.load(folder + '/source.yaml', Simple) == original\n"
+            "for out in FORMATS:\n"
+            "    path = f'{folder}/dumped.{out}'\n"
+            "    dataconf.dump(path, original, out=out)\n"
+            "    assert dataconf.load(path, Simple) == original\n"
+        )
+        env = {**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0"}
+        env["PYTHONCOERCECLOCALE"] = "0"
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "é" in (tmp_path / "dumped.json").read_bytes().decode()

@@ -1,12 +1,19 @@
+import ast
+import json
 import os
 import tempfile
+import tomllib
 from abc import ABCMeta
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
 from datetime import timedelta
+from importlib import metadata
+from importlib import resources
+from pathlib import Path
 
 import pytest
+import yaml
 from dateutil.relativedelta import relativedelta
 
 import dataconf
@@ -311,3 +318,48 @@ class TestParser:
         assert dataconf.dict({}, BorkedOpt) == BorkedOpt(foo=None)
         assert dataconf.dict({"foo": 123}, BorkedOpt) == BorkedOpt(foo=123)
         assert dataconf.dict({"foo": "asdf"}, BorkedOpt) == BorkedOpt(foo="asdf")
+
+
+class TestPackage:
+    def test_version_attribute(self) -> None:
+        assert dataconf.__version__ == metadata.version("dataconf")
+
+    def test_supported_python_versions(self) -> None:
+        root = Path(PARENT_DIR)
+        project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+        prefix = "Programming Language :: Python :: "
+        listed = [
+            c.removeprefix(prefix)
+            for c in project["classifiers"]
+            if c.startswith(prefix)
+        ]
+        workflow = yaml.safe_load((root / ".github/workflows/tests.yml").read_text())
+        matrix = workflow["jobs"]["test"]["strategy"]["matrix"]
+        assert listed == matrix["python-version"]
+        assert project["requires-python"] == f">={listed[0]}"
+
+    def test_release_tags(self) -> None:
+        root = Path(PARENT_DIR)
+        config = json.loads((root / "release-please-config.json").read_text())
+        package = config["packages"]["."]
+        assert package["include-v-in-tag"] is True
+        assert package["include-component-in-tag"] is False
+        # The release of 4.0.1, whose tag has the former form.
+        assert config["bootstrap-sha"] == "c0f997b75fb82c7af2a560448ce7915fe7f5337a"
+        project = tomllib.loads((root / "pyproject.toml").read_text())
+        assert project["tool"]["commitizen"]["tag_format"].startswith("v$major")
+
+    def test_types_are_shipped(self) -> None:
+        assert resources.files("dataconf").joinpath("py.typed").is_file()
+        names = {"on", "parse", "env", "dict", "string", "url", "file", "cli"}
+        names |= {"load", "loads"}
+        # Read from the source: dataconf.dict hides the builtin of its own annotation.
+        source = resources.files("dataconf").joinpath("main.py").read_text()
+        functions = [
+            node
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.FunctionDef) and node.name in names
+        ]
+        assert {node.name for node in functions} == names
+        for node in functions:
+            assert node.returns is not None, node.name
