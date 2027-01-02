@@ -13,13 +13,13 @@ The rules named below are those of `silcrow agent adopt`:
 
 ## Decided
 
-`__parse` only chooses a function by type: what the tables below place in one of its branches is in `_parse_dataclass`, `_parse_union`, `_parse_interface` and the other `_parse_` functions, and what they place in `__names_parse` is also in `_name_path`, which reads a name, and in `_combined`, which puts the names together. Dates, durations, UUIDs and bytes share `_parse_written`, with a reader for each type in `_READERS`. `__parse` is marked `silcrow:technical`, so that a law about one type does not read the rules of the others.
+The code lives in one module per subject: `annotations`, `trees`, `values`, `parsing`, `dumping`, `hocon`, `writers` and `names`, each importing only the ones before it. `__parse` only chooses a function by type: what the tables below place in one of its branches is in `_parse_dataclass`, `_parse_union`, `_parse_interface` and the other `_parse_` functions, and what they place in `__names_parse` is also in `_name_path`, which reads a name, and in `_combined`, which puts the names together. Dates, durations, UUIDs and bytes share `_parse_written`, with a reader for each type in `_READERS`. `__parse` is marked `silcrow:technical`, so that a law about one type does not read the rules of the others.
 
 ### Sources
 
 | Gap | Rule | Change |
 | --- | --- | --- |
-| JSON text lost escapes and empty list items in a file, a URL, an array or a nested config, and kept them in a string | promise, align | `utils._parse_hocon` tries JSON first and serves every source. `NaN` is a number. Keys are read as before, see the last revision. Tests: `test_json_text_is_decoded_as_json`, `test_nested_config_reads_json` |
+| JSON text lost escapes and empty list items in a file, a URL, an array or a nested config, and kept them in a string | promise, align | `_parse_hocon` tries JSON first and serves every source. `NaN` is a number. Keys are read as before, see the last revision. Tests: `test_json_text_is_decoded_as_json`, `test_nested_config_reads_json` |
 | An unknown `loader` was read as HOCON | owner, explicit | `_normalize_loader` refuses it and names the accepted loaders. `json` and `properties` are accepted names. Test: `test_unknown_loader` |
 | YAML files were decoded with the locale of the machine | align | `Multi.file` reads bytes and `_decode` reads UTF-8 for every format |
 | `allow_missing` hid a file in a directory the program may not enter | explicit | `Multi.file` raises the `PermissionError`, and any failure of a file that exists. Tests: `test_allow_missing_forbidden_directory`, `test_allow_missing_under_a_file`, `test_allow_missing_name_that_no_file_has` |

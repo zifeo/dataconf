@@ -38,8 +38,8 @@ from dataconf.exceptions import ParseException
 from dataconf.exceptions import TypeConfigException
 from dataconf.exceptions import UnexpectedKeysException
 from dataconf.main import parse
-from dataconf.utils import __cli_parse as cli_parse
-from dataconf.utils import __env_vars_parse as env_parse
+from dataconf.names import __cli_parse as cli_parse
+from dataconf.names import __env_vars_parse as env_parse
 from tests.conftest import file_handler
 from tests.test_parse import Base
 from tests.test_parse import First

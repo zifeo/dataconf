@@ -18,7 +18,12 @@ from yaml import load as yaml_load
 from yaml import safe_dump
 from yaml.constructor import ConstructorError
 
-from dataconf import utils
+from dataconf import dumping
+from dataconf import hocon
+from dataconf import names
+from dataconf import parsing
+from dataconf import trees
+from dataconf import writers
 from dataconf.exceptions import ParseException
 
 HOCON = 1
@@ -75,15 +80,15 @@ def _decode(data: bytes) -> str:
 
 
 def _hocon_parse(s: str, basedir: str | None):
-    # § yk3gh9k5v@6yjsa
+    # § yk3gh9k5v@pky0t
     try:
-        # § one rmpjdhqng.a@m3kv2
-        return utils._parse_hocon(s, basedir)
+        # § one rmpjdhqng.a@fx1ea
+        return hocon._parse_hocon(s, basedir)
     except pyparsing.ParseBaseException as e:
-        # § one yk3gh9k5v.a@5vk3f
-        raise ParseException(f'{utils._syntax_place(e)}, got "{e.line}"') from e
-    except utils._HOCON_ERRORS as e:
-        # § yk3gh9k5v.b@7xn0q
+        # § one yk3gh9k5v.a@8q8bb
+        raise ParseException(f'{hocon._syntax_place(e)}, got "{e.line}"') from e
+    except hocon._HOCON_ERRORS as e:
+        # § yk3gh9k5v.b@j6c2h
         raise ParseException(str(e)) from e
 
 
@@ -144,20 +149,20 @@ def _toml_loads(s: str):
 def parse(
     conf: ConfigTree, clazz, strict: bool = True, ignore_unexpected: bool = False
 ) -> Any:
-    # § qx24fhf67@4tfzs
-    return _fill(utils._tree(conf), clazz, strict, ignore_unexpected)
+    # § qx24fhf67@vs13x
+    return _fill(hocon._tree(conf), clazz, strict, ignore_unexpected)
 
 
 def _fill(tree: Any, clazz, strict: bool, ignore_unexpected: bool) -> Any:
-    return utils.__parse(tree, clazz, "", strict, ignore_unexpected)
+    return parsing.__parse(tree, clazz, "", strict, ignore_unexpected)
 
 
 def env_vars_parse(*args, **kwargs):
-    return utils.__env_vars_parse(*args, **kwargs)
+    return names.__env_vars_parse(*args, **kwargs)
 
 
 def cli_parse(*args, **kwargs):
-    return utils.__cli_parse(*args, **kwargs)
+    return names.__cli_parse(*args, **kwargs)
 
 
 def _check_options(kwargs) -> None:
@@ -202,10 +207,10 @@ class Multi:
     def env(self, prefix: str, **kwargs) -> "Multi":
         _check_options(kwargs)
         if not prefix:
-            # § cxt66n395.b@y3jkp
+            # § cxt66n395.b@y8595
             raise ParseException(
                 "`env` needs a prefix, which keeps the variables of other programs out of the config. "
-                f"Pass {utils.UNPREFIXED!r} as the prefix to read every variable of the process"
+                f"Pass {names.UNPREFIXED!r} as the prefix to read every variable of the process"
             )
         self._relax(kwargs, "env")
         return self.dict(env_vars_parse(prefix, os.environ), **kwargs)
@@ -214,8 +219,8 @@ class Multi:
         _check_options(kwargs)
         if obj is None:
             obj = {}
-        # § one rmpjdhqng.a@b1ts6
-        conf = utils._tree(obj)
+        # § one rmpjdhqng.a@chm6w
+        conf = hocon._tree(obj)
         return self._next(conf, kwargs)
 
     def _text(
@@ -228,7 +233,7 @@ class Multi:
     ) -> "Multi":
         if loader == YAML:
             data = _yaml_load(s, name)
-            # § one je1f7z430@94x7w
+            # § one je1f7z430@t0fbp
             return self.dict({} if data is None else data, **kwargs)
 
         if loader == TOML:
@@ -284,7 +289,7 @@ class Multi:
             with open(path, "rb") as f:
                 data = f.read()
         except (OSError, ValueError) as e:
-            # § chmvpwf6r.c@gt591
+            # § chmvpwf6r.c@g4k46
             # No file has the name when it is too long, loops or holds a null byte.
             # A directory without access hides whether the file exists.
             absent = not (isinstance(e, PermissionError) or os.path.exists(path))
@@ -302,9 +307,9 @@ class Multi:
         return self.dict(cli_parse(argv), **kwargs)
 
     def on(self, clazz: type) -> Any:
-        # § one cd16kcq1b@7pbbn, yd1z0yvs1.a@90f3d
-        conf = utils._layer(utils._copied(self.confs))
-        # § one rmpjdhqng@7ws8k, v0hqntrnc@qy50x
+        # § one cd16kcq1b@gv761, yd1z0yvs1.a@h3tp0
+        conf = trees._layer(trees._copied(self.confs))
+        # § one rmpjdhqng@j93kp, v0hqntrnc@z2px2
         return _fill(
             conf,
             clazz,
@@ -365,7 +370,7 @@ def dump(file: str | os.PathLike[str], instance: object, out: str | int):
 
 
 def dumps(instance: object, out: str | int):
-    # § fej8fb9g8@pkvka
+    # § fej8fb9g8@f9paz
     if isinstance(out, int):
         # § fej8fb9g8.b@txsvr
         out = {HOCON: "hocon", YAML: "yaml", TOML: "toml"}.get(out)
@@ -373,18 +378,18 @@ def dumps(instance: object, out: str | int):
     # § one fej8fb9g8.a@wmkt5
     if fmt not in _OUT_FORMATS:
         raise ParseException(f"out format must be one of: {', '.join(_OUT_FORMATS)}")
-    conf = utils.__generate(instance, "", fmt)
-    # § vec8s27q6@kv3vr
+    conf = dumping.__generate(instance, "", fmt)
+    # § vec8s27q6@fh0c5
     if fmt == "hocon":
-        return utils.__to_hocon(conf)
+        return writers.__to_hocon(conf)
     if fmt == "yaml":
         return safe_dump(conf, sort_keys=False)
     if fmt == "json":
         return json.dumps(conf, indent=2, ensure_ascii=False) + "\n"
     if fmt == "properties":
-        return utils.__to_properties(conf)
+        return writers.__to_properties(conf)
     # § end vec8s27q6
     if not isinstance(conf, Mapping):
-        # § vrzeva34k.g@2dbe3
+        # § vrzeva34k.g@mx32k
         raise ParseException(f"TOML cannot encode {type(conf)} at root")
     return tomli_w.dumps(conf)

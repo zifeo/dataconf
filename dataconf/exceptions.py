@@ -28,3 +28,8 @@ class EnvListFormatException(Exception):
 
 class ParseException(Exception):
     """Parsing exception."""
+
+
+def path_to_str(path: str) -> str:
+    # § ky5cfc0qb.d@196p5
+    return path if len(path) > 0 else "root"

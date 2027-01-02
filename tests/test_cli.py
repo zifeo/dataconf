@@ -13,7 +13,7 @@ from dataconf.exceptions import EnvListOrderException
 from dataconf.exceptions import ParseException
 from dataconf.exceptions import TypeConfigException
 from dataconf.exceptions import UnexpectedKeysException
-from dataconf.utils import __cli_parse as cli_parse
+from dataconf.names import __cli_parse as cli_parse
 from tests.test_fuzz_fixes import Simple
 
 FORMATS = ["hocon", "json", "yaml", "toml", "properties"]
