@@ -80,7 +80,7 @@ An index in a name builds a list. Names also hold numbers that are no index, suc
 
 `test_ls`, `test_ls_obj` and `test_env_nested_list_no_spare` hold the shapes, and `test_env_leading_zeros_and_unicode_digits` the numbers that stay in the key. Order by text would place `P_LS_10` before `P_LS_2` and report a gap in a complete list, which pull request #271 fixed (`test_env_list_10`).
 
-Once the list is open, two underscores before an index say the same as one: `P_A_0` and `P_A__1` are two items of `a`.
+Once the list is open, two underscores before an index say the same as one: `P_A_0`, `P_A__1` and `P_A_2` are three items of `a` (`test_ls_index_after_two_underscores`).
 
 A gap is refused rather than closed, since closing it would move every later item to an index nobody wrote (`test_ls_order`). A key such as `P_A_0_B` usually misses an underscore: the object form is `P_A_0__B` (`test_ls_wrong_obj`).
 
@@ -100,7 +100,7 @@ Two names of one source may also give one key two values of the same shape. Argu
 
 **§ <a id="qwqkb130c">qwqkb130c</a> When two names of one source give one key a value of the same shape, the later argument of the command line counts, and the more precise variable of the environment.**
 
-- (a) A variable is the more precise one when its name goes on, with the same underscores, inside the nested config that the other holds.
+- (a) A variable is the more precise one when its name goes on inside the nested config that the other holds.
 
 - (b) If two variables after one prefix name the same key or the same list item, such as `P_A` and `P_a`, or `P_A_0_` and `P_A__0_`, then the load fails with a `ParseException` that names both.
 
@@ -110,7 +110,7 @@ Two names of one source may also give one key two values of the same shape. Argu
 
 - (e) When an argument gives a whole list, it replaces the items that earlier arguments gave, whatever their shape, and an argument after it replaces or adds one item.
 
-The position on the command line decides, whatever the names are: `--k--b 1 --k- "{b: 2}"` gives 2, and the other order gives 1. A doubled underscore is the one of `P_A_` beside `P_A__`, or of `P_A_0` beside `P_A__0`. The third clause is the rule of [layering](layering.md) for two sources, and so is the last one: a list is replaced, not extended. `--k-0 5 --k-1 6 --k- "[1]"` gives `[1]`, where the 6 would otherwise survive in a list its author wrote whole. `--k- "[1]" --k-1 6` gives `[1, 6]`. Where a list inside a list is opened with one underscore before an index and given whole with two, as in `P_A_0_0` beside `P_A__0_`, the load refuses the pair, in variables and in arguments. `test_later_argument_wins`, `test_precise_name_wins_over_a_nested_config` and `test_two_variables_for_one_key` hold the cases.
+The position on the command line decides, whatever the names are: `--k--b 1 --k- "{b: 2}"` gives 2, and the other order gives 1. The third clause is the rule of [layering](layering.md) for two sources, and so is the last one: a list is replaced, not extended. `--k-0 5 --k-1 6 --k- "[1]"` gives `[1]`, where the 6 would otherwise survive in a list its author wrote whole. `--k- "[1]" --k-1 6` gives `[1, 6]`. The name of a replaced argument still follows the grammar of lists: `--k-0-2 5 --k- "[]"` gives the list `k` a key `0_2`, and is refused. The number of underscores before an index says nothing of precision, since one and two name the same item: `P_A_0_0` completes the list that `P_A__0_` holds, as `P_A_0__B` completes an object there. `test_later_argument_wins`, `test_replaced_argument_keeps_the_grammar`, `test_precise_name_wins_over_a_nested_config` and `test_two_variables_for_one_key` hold the cases.
 
 ## Nested configs
 

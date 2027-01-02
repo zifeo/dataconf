@@ -13,7 +13,7 @@ The rules named below are those of `silcrow agent adopt`:
 
 ## Decided
 
-`__parse` only chooses a function by type: what the tables below place in one of its branches is in `_parse_dataclass`, `_parse_union`, `_parse_interface` and the other `_parse_` functions, and what they place in `__names_parse` is also in `_put` and `_set_lens`. The cut moved code and changed no behaviour. `__parse` is marked `silcrow:technical`, so that a law about one type does not read the rules of the others.
+`__parse` only chooses a function by type: what the tables below place in one of its branches is in `_parse_dataclass`, `_parse_union`, `_parse_interface` and the other `_parse_` functions, and what they place in `__names_parse` is also in `_name_path`, which reads a name, and in `_combined`, which puts the names together. Dates, durations, UUIDs and bytes share `_parse_written`, with a reader for each type in `_READERS`. `__parse` is marked `silcrow:technical`, so that a law about one type does not read the rules of the others.
 
 ### Sources
 
@@ -23,8 +23,8 @@ The rules named below are those of `silcrow agent adopt`:
 | An unknown `loader` was read as HOCON | owner, explicit | `_normalize_loader` refuses it and names the accepted loaders. `json` and `properties` are accepted names. Test: `test_unknown_loader` |
 | YAML files were decoded with the locale of the machine | align | `Multi.file` reads bytes and `_decode` reads UTF-8 for every format |
 | `allow_missing` hid a file in a directory the program may not enter | explicit | `Multi.file` raises the `PermissionError`, and any failure of a file that exists. Tests: `test_allow_missing_forbidden_directory`, `test_allow_missing_under_a_file`, `test_allow_missing_name_that_no_file_has` |
-| Keys that are not text kept their type inside a tuple | align | Tuple branch in `_stringify_keys`. Test: `test_non_text_keys_in_tuple` |
-| Two keys with the same text form lost a value | explicit | `_stringify_keys` refuses them and names their place. Test: `test_keys_with_same_text_form` |
+| Keys that are not text kept their type inside a tuple | align | Tuple branch in `_tree`. Test: `test_non_text_keys_in_tuple` |
+| Two keys with the same text form lost a value | explicit | `_tree` refuses them and names their place. Test: `test_keys_with_same_text_form` |
 | The type of `loader` excluded the constants | promise | `Multi.string`, `Multi.url` and `Multi.file` declare `str` or `int` |
 | `urlopen` had no statement of its own | none, placement only | `Multi.url` binds its response first. Behaviour unchanged |
 | The README gave a tab in YAML, a dead URL, and a false default loader for `load` | reference | README, section "API" |
@@ -46,8 +46,8 @@ The rules named below are those of `silcrow agent adopt`:
 | Gap | Rule | Change |
 | --- | --- | --- |
 | Arguments did not convert text to numbers | owner, promise | `Multi.cli` turns strict mode off, as `Multi.env` does, for the whole chain. README updated. Test: `test_text_converts` |
-| Two shapes for one key lost a value | explicit | `_put` and `_set_lens` refuse them. Test: `test_two_shapes_for_one_key` |
-| A list given a key reported an order error | promise | `append` checks the format before the order. Test: `test_ls_with_a_key` |
+| Two shapes for one key lost a value | explicit | `_combined` refuses them. Test: `test_two_shapes_for_one_key` |
+| A list given a key reported an order error | promise | `_name_path` checks the format, before `_combined` checks the order. Test: `test_ls_with_a_key` |
 | Capitals changed the order in which indexes were read | promise | The variables are sorted by their lower-case name. Test: `test_order_ignores_capitals` |
 | `${NAME}` from the environment and a stray argument had no test | test | `test_nested_config_reads_the_environment`, `test_invalid` |
 
@@ -67,7 +67,7 @@ The rules named below are those of `silcrow agent adopt`:
 | A HOCON duration in milliseconds did not load into `relativedelta` | align | The `relativedelta` branch converts a `timedelta`. Test: `test_milliseconds` |
 | Half a year or half a month was rounded | explicit | The `relativedelta` branch refuses them. Test: `test_fractional_calendar_units` |
 | Bare `typing.Tuple`, `Mapping` and `MutableMapping` were not refused as untyped | promise, align | `__parse` raises `MissingTypeException` where it would fill them. Tests: `test_bare_collection`, `test_bare_sequence` |
-| A wrapped type behaved otherwise in a union and when absent | promise | `_union_members` and `_constructor_args` unwrap it. Tests: `test_absent_field_with_wrapped_type`, `test_absent_field_with_alias`, `test_wrapped_bool_and_str_keep_text`, `test_aliased_bool_and_str_keep_text` |
+| A wrapped type behaved otherwise in a union and when absent | promise | `_kinds` and `_constructor_args` unwrap it. Tests: `test_absent_field_with_wrapped_type`, `test_absent_field_with_alias`, `test_wrapped_bool_and_str_keep_text`, `test_aliased_bool_and_str_keep_text` |
 | An offset kept as written had no law and no test that tells it from a conversion | test | Clause of the law on dates. Test: `test_offset_is_kept` |
 | Accepted and refused forms without a test | test | `test_text_that_is_no_number`, `test_text_that_spells_no_value`, `test_duration_without_unit`, `test_bytes_are_utf8`, `test_numbered_object`, `test_mapping_refuses_other_values`, `test_any_tuple_and_null`, `test_unsupported_annotation` |
 
@@ -166,7 +166,7 @@ The same inputs then ran on the released version and on this tree, and each diff
 | `Mapping \| None` left out, `Mapping \| str` given a text | released | `__parse` raises `MissingTypeException` only where it would fill the collection. `list` and `dict` follow the same rule. Test: `test_bare_collection` |
 | A JSON key with a dot or a sign, outside an object given to `string`, was split or lost its sign, and two objects under one key kept the last | released, and a question for the owner | `_quoted_keys` gives pyhocon the key between quotes. Test: `test_json_keys_outside_a_string` |
 | `allow_missing` failed on a name that no file can have | released | `Multi.file`. Test: `test_allow_missing_name_that_no_file_has` |
-| `P_A_0` beside `P_A__1` was refused | released | The branch is gone, and `append` refuses what is no index. Test: `test_ls_index_after_two_underscores` |
+| `P_A_0` beside `P_A__1` was refused | released | The branch is gone, and `_name_path` refuses what is no index. A `P_A_2` beside the two loads as well, since the items are put in order once every name is read. Test: `test_ls_index_after_two_underscores` |
 | A key `1` became the text `'1'` in YAML | released | `__generate` keeps the keys YAML has a form for. Test: `test_yaml_keeps_its_own_keys` |
 | An unknown `out` was hidden by a value without a form | released | `dumps` checks the name first. Test: `test_unknown_dump_format` |
 | A `Decimal` lost digits, or became infinite, in the JSON form of HOCON output | explicit | `__to_hocon` refuses it. HOCON syntax writes it whole. Test: `test_decimal_beside_text_that_needs_json` |
@@ -241,16 +241,16 @@ The laws were judged a last time, on the revised tree, and the last question was
 | An abstract dataclass ended the load of a union or an interface with a `TypeError` | released | `__parse` refuses it, so the next candidate is tried. Test: `test_abstract_dataclass_is_never_built` |
 | `Annotated` was refused behind an alias or a `NewType`, and inside `InitVar[...]` | align, on a field | `_unwrap_type`. Tests: `test_annotated_type_behind_another_name`, `test_annotated_type_behind_an_alias` |
 | May a `date` or a `datetime` field read a month or a year? | explicit, as for the hour | No, nor a week. `_with_day` refuses them. Test: `test_date_names_its_day` |
-| An argument that gives a whole list kept an item of the arguments before it | explicit | `__names_parse` leaves the earlier items out. Test: `test_later_argument_wins` |
-| `P_A_0_` beside `P_A__0_` lost a value | explicit | Each name has a rank, the position of an argument and the length of a variable, and two of one rank for one key are refused. This replaces two ways to compare names. Test: `test_two_variables_for_one_key` |
+| An argument that gives a whole list kept an item of the arguments before it | explicit | `_combined` leaves the earlier items out. Test: `test_later_argument_wins` |
+| `P_A_0_` beside `P_A__0_` lost a value | explicit | Each name is read as the path of a key. An argument counts by its position and a variable by the length of its path, and two variables with one path are refused. So `P_A_0_0` completes `P_A__0_`. Tests: `test_two_variables_for_one_key`, `test_precise_name_wins_over_a_nested_config` |
 | An unknown option came out after the source was read, or never | explicit | `_check_options` opens each step. Test: `test_unknown_option_comes_before_the_source` |
 | `out` failed on a constant with an `AttributeError`, and `dump` declared a text path alone | align, on `loader` and `file` | `dumps`, `dump`. Tests: `test_dump_format_by_constant`, `test_unknown_dump_format` |
 | Messages named internal classes, or no place, or a dump during a load | promise | `_given_type`, and `__generate` refuses what a format cannot hold while it knows the path. `__to_toml` and its copies of that refusal are gone. Tests: `test_message_names_no_internal_class`, `test_bytes_key_that_is_not_utf8`, `test_refusal_names_the_place` |
 | `P_A_="[${NAME}]"` failed with an error about a class of pyhocon | align, on an object | `_parse_hocon` gives pyhocon the list inside an object. Test: `test_nested_config_reads_the_environment` |
-| A HOCON duration too large for Python raised `OverflowError` | align | `_HOCON_ERRORS`, and the `timedelta` branch of `__parse`. Test: `test_hocon_duration_out_of_range` |
+| A HOCON duration too large for Python raised `OverflowError` | align | `_HOCON_ERRORS`, and `_parse_written`. Test: `test_hocon_duration_out_of_range` |
 | `UNSAFE_UNPREFIXED` left out `0_B`, which a prefix reads | align | `_NO_ENV_NAME`. Test: `test_unprefixed` |
 | No tag of the last release has the new form, so release-please would count the whole history | promise | `bootstrap-sha` in `release-please-config.json` names the commit of 4.0.1, and release-please ignores it once a release of the new form exists. Test: `test_release_tags` |
-| A `T` alone and the second form of ISO 8601 durations, `Infinity` in JSON output, the encoding of what the command prints, an exception of dataconf raised by a class, the HOCON path `labels."a.b"`, `P_A_0_0` beside `P_A__0_` | narrow | The laws, their prose or the README say what is supported |
+| A `T` alone and the second form of ISO 8601 durations, `Infinity` in JSON output, the encoding of what the command prints, an exception of dataconf raised by a class, the HOCON path `labels."a.b"` | narrow | The laws, their prose or the README say what is supported |
 | Laws whose deciding code had no marker | none, placement only | `_default_tree`, `_item_kinds`, `_tree` and the `push` trigger of `tests.yml` have one |
 
 ## Removed

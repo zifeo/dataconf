@@ -248,22 +248,20 @@ class Multi:
         _check_options(kwargs)
         # § one hz0222ad1@wn7br
         path = os.fspath(path)
-        if loader is not None:
-            loader = _normalize_loader(loader)
-        # § one chmvpwf6r@88dbm
+        loader = _loader_for(loader, path)
+        # § one chmvpwf6r@btgqs
         try:
             with open(path, "rb") as f:
                 data = f.read()
         except (OSError, ValueError) as e:
-            # § chmvpwf6r.c@ps19c
+            # § chmvpwf6r.c@xkagn
             # No file has the name when it is too long, loops or holds a null byte.
             # A directory without access hides whether the file exists.
             absent = not (isinstance(e, PermissionError) or os.path.exists(path))
             if not (allow_missing and absent):
-                # § chmvpwf6r.a@6ynfd
+                # § chmvpwf6r.a@qf272
                 raise
             return self.dict({}, **kwargs)
-        loader = _loader_for(loader, path)
         return self._text(
             _decode(data), loader, kwargs, basedir=os.path.dirname(path), name=path
         )
@@ -274,7 +272,7 @@ class Multi:
         return self.dict(cli_parse(argv), **kwargs)
 
     def on(self, clazz: type) -> Any:
-        # § one cd16kcq1b@d1pgq, yd1z0yvs1.a@v7zza
+        # § one cd16kcq1b@c8w60, yd1z0yvs1.a@h2ysx
         conf = utils._layer(copy.deepcopy(self.confs))
         # § one rmpjdhqng@7gee6, v0hqntrnc@s6npx
         return _fill(
@@ -346,7 +344,7 @@ def dumps(instance: object, out: str | int):
     if fmt not in _OUT_FORMATS:
         raise ParseException(f"out format must be one of: {', '.join(_OUT_FORMATS)}")
     conf = utils.__generate(instance, "", fmt)
-    # § vec8s27q6@rff4t
+    # § vec8s27q6@gg33t
     if fmt == "hocon":
         return utils.__to_hocon(conf)
     if fmt == "yaml":

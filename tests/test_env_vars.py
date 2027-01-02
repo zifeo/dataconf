@@ -186,6 +186,8 @@ class TestEnvVars:
     def test_ls_index_after_two_underscores(self) -> None:
         env = {"P_A_0": "x", "P_A__1": "y"}
         assert env_vars_parse("P", env) == dict(a=["x", "y"])
+        env = {"P_A_0": "x", "P_A__1": "y", "P_A_2": "z"}
+        assert env_vars_parse("P", env) == dict(a=["x", "y", "z"])
         with pytest.raises(EnvListOrderException, match="P_A__2 "):
             env_vars_parse("P", {"P_A_0": "x", "P_A__2": "y"})
         assert env_vars_parse("P", {"P_A__0": "x"}) == dict(a={"0": "x"})
@@ -218,7 +220,6 @@ class TestEnvVars:
             ({"P_A_0_": "{x:1}", "P_A__0_": "{x:2}"}, "P_A_0_.*P_A__0_"),
             ({"P_A_0_": "{x:1}", "P_A__0_": "{y:2}"}, "P_A_0_.*P_A__0_"),
             ({"P_A_0_": "[1]", "P_A__0_": "[2]"}, "P_A_0_.*P_A__0_"),
-            ({"P_A_0_0": "1", "P_A__0_": "[2]"}, "P_A_0_0.*P_A__0_"),
         ],
     )
     def test_two_variables_for_one_key(self, env: dict[str, str], names: str) -> None:
@@ -238,6 +239,9 @@ class TestEnvVars:
 
         env = {"P_A_0__B": "2", "P_A__0_": "{b:1, c:1}"}
         assert env_vars_parse("P", env) == dict(a=[dict(b="2", c=1)])
+
+        env = {"P_A_0_0": "1", "P_A__0_": "[2, 3]"}
+        assert env_vars_parse("P", env) == dict(a=[["1", 3]])
 
         with pytest.raises(ParseException, match="P_A__B_ "):
             env = {"P_A_": "{b:{c:1}}", "P_A__B_": "{c:{d:1}}"}
