@@ -25,7 +25,7 @@ A missing setting, a misspelled one and a class that forgets a type are correcte
 
 The tests hold the kinds one by one: `test_union` and `test_traits_failure` the first two rows, `test_missing_field`, `test_list` and `test_fixed_length_mismatch` the third, then `test_ignore_unexpected`, `test_traits_ambiguous`, `test_missing_type` and `test_bad_datetime`. The null of the third row comes from pull request #152, whose review asked for a failure. A null for any other type is a value of the wrong type, and falls in the first row. The last row is the kind that two keys with one text form already have, since the source gives one thing twice (`test_one_source_with_both_spellings`, `test_mapping_key_that_does_not_fit`).
 
-The second row speaks of the value as a whole. Trying a type and being refused is a normal step of the choice, so the kind of an inner refusal is no longer the kind of the failure. Three failures are different, and end the load even while other types remain to try, as [alternatives](alternatives.md) says: an incomplete annotation, a mistake of the class that no config can correct, an ambiguous object, which only `_type` settles, and an error that the class raises itself, which keeps its own exception.
+The second row speaks of the value as a whole. Trying a type and being refused is a normal step of the choice, so the kind of an inner refusal is no longer the kind of the failure. Three failures are different, and fail the load even while other types remain to try, as [alternatives](alternatives.md) says: an incomplete annotation, a mistake of the class that no config can correct, an ambiguous object, which only `_type` settles, and an error that the class raises itself, which keeps its own exception.
 
 The grammar of the environment has two exceptions of its own for lists, described in [environment and arguments](environment-and-arguments.md).
 
@@ -43,13 +43,47 @@ The README shows what a message looks like, in its section "CLI usage": `expecte
 
 - (d) A path joins the names of fields and keys with dots, from the top of the config, and the top itself is written `root`.
 
-`test_union` and `test_traits_failure` hold such paths, `.b` and `.input_source`. `test_default_implicit` holds `root`, which commit f6a8a46, "better error management", put in place of an empty path. An item of a list adds `[]` to the path of the list, as in `.nested_list[].b`. A path uses the name of the field even where the config spells the key with dashes. Where a union or an interface refuses a value, its message gives the reasons of its alternatives, as [alternatives](alternatives.md) says, so the path of the inner mistake is there too.
+- (e) The path of an item of a list or a tuple ends with its position, counted from 0.
+
+`test_union` and `test_traits_failure` hold such paths, `.b` and `.input_source`. `test_default_implicit` holds `root`, which commit f6a8a46, "better error management", put in place of an empty path. An item of a list adds its position to the path of the list, as in `.nested_list[1].b`: a refusal lists many mistakes, and without the position two items with the same mistake would give the same line. The positions are those of Python, and of the variables that fill a list, such as `PREFIX_LS_0`. A path uses the name of the field even where the config spells the key with dashes. Where a union or an interface refuses a value, its message gives the reasons of its alternatives, as [alternatives](alternatives.md) says, so the path of the inner mistake is there too.
 
 The third row cannot use a path. A name that breaks the grammar has no place in the config yet, and the load reads many variables that the author of the config did not write. The message about a nested config already opens with the variable, `env var P_A_ ends with ...`, and the message about a stray argument quotes it.
 
 A key has no path of its own where it is the key that is wrong. The message then names the path of its object: `empty key at .ports`, or `expected type <class 'int'> at key 'x' of .ports` for a key that does not fit its declared type (`test_empty_key`, `test_mapping_key_that_does_not_fit`, `test_bytes_key_that_is_not_utf8`).
 
 An object of the config is a `dict` in these messages, whatever dataconf holds it in: the name of an internal class sends the reader to the wrong place (`test_message_names_no_internal_class`).
+
+## Several mistakes
+
+A config written by hand often holds more than one mistake. A misspelled key is already two: the key that the class does not know, and the field that is left without a value. Giving one mistake per attempt makes the person start the program once per mistake, and a deployment makes each attempt long.
+
+**§ <a id="hbq9eyf6r">hbq9eyf6r</a> When the values of a config hold several mistakes, the refusal of the load lists them all.**
+
+- (a) The refusal has the exception of the first mistake that the load meets.
+
+- (b) Where a type offers several candidates for a value, the load leaves a candidate at its first mistake.
+
+- (c) If a class raises an exception of its own after another value failed the load, then the refusal gives the mistakes of the config in place of the exception.
+
+- (d) When a load meets its 100th mistake, it stops reading the config, and the refusal says that more may follow.
+
+- (e) Where the load refuses a value as a whole, such as a tuple of the wrong length or an object that spells a field twice, the refusal gives that mistake alone for the value.
+
+- (f) The load leaves the default of an absent field at its first mistake.
+
+A program that catches `UnexpectedKeysException` or `MalformedConfigException` keeps working, since the first mistake is the one that alone ended the load before (`test_first_mistake_gives_the_kind`). An `ExceptionGroup` of Python lost: none of these handlers would catch it. A refusal with one mistake is that mistake, with no list around it. The order is the one of [dataclasses](dataclasses.md): the keys of an object, its plain values, then the objects and lists below. `test_several_mistakes_are_given_at_once` holds the whole message.
+
+A candidate that does not fit is often the wrong one, and the mistakes past its first say little. Looking for them would also read a tree once per candidate at each of its levels, the cost that [dataclasses](dataclasses.md) avoids. An optional section has one candidate, and so has an interface where `_type` names one subclass, so these give all their mistakes (`test_several_mistakes_of_one_candidate`).
+
+An exception of the class may follow from nothing the config says wrong, and the program can only see one exception. The config is corrected first, and the next load meets the error of the class. A `SystemExit` of the class counts as such an exception, and an interruption from the keyboard ends the load at once (`test_mistakes_met_before_an_error_of_the_class`).
+
+A list of the wrong type has one mistake for each item, and a long one would fill the log and the memory of the program. Nobody corrects a hundred mistakes before the next attempt. The count is the one of the whole load, since the optional sections of a config may hold one another, and a value with several candidates counts for one mistake (`test_load_stops_after_many_mistakes`).
+
+A tuple of the wrong length does not say which item is missing, and an object that spells a field twice does not say which value is meant, so what lies inside has no type to be read as.
+
+A default belongs to the program, and the person who corrects the config cannot change it. A class that holds itself through its defaults has no end either: each one read in full would bring the next (`test_default_is_left_at_its_first_mistake`).
+
+The laws above and below speak of one source at a time: text that breaks its format, a file that is absent and a variable whose name breaks the grammar end the load before any value is read.
 
 ## Text that cannot be read
 

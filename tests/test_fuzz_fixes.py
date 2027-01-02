@@ -588,7 +588,7 @@ class TestFuzzFixes:
         class A:
             m: dict[str, str | None]
 
-        with pytest.raises(ParseException, match="null dict values"):
+        with pytest.raises(ParseException, match="null at"):
             dumps(A(m={"a": None}), out="toml")
 
     def test_properties_quotes_and_empty_list(self) -> None:
@@ -604,7 +604,7 @@ class TestFuzzFixes:
         )
         assert 's = "a=b"' in text
         assert "xs = []" in text
-        with pytest.raises(ParseException, match="null list items"):
+        with pytest.raises(ParseException, match="null at"):
             dumps(A(p=Path("x"), xs=["a", None], s="s"), out="properties")  # type: ignore[list-item]
 
     def test_parse_does_not_leave_type_error_from_subclasses(self) -> None:
@@ -698,18 +698,18 @@ class TestDump:
     @pytest.mark.parametrize(
         "out,value,place",
         [
-            ("json", {"a": [b"\xff"]}, ".a[]"),
+            ("json", {"a": [b"\xff"]}, ".a[0]"),
             ("json", {"a": {b"\xff": 1}}, ".a"),
-            ("toml", {"a": {"b": [1, None]}}, ".a.b[]"),
-            ("toml", {"a": [{"b": None}]}, ".a[].b"),
-            ("properties", {"a": {"b": [1, None]}}, ".a.b[]"),
-            ("properties", {"a": [{"b": None}]}, ".a[].b"),
+            ("toml", {"a": {"b": [1, None]}}, ".a.b[1]"),
+            ("toml", {"a": [{"b": None}]}, ".a[0].b"),
+            ("properties", {"a": {"b": [1, None]}}, ".a.b[1]"),
+            ("properties", {"a": [{"b": None}]}, ".a[0].b"),
             ("properties", {"a": {"b.c": 1}}, ".a"),
-            ("properties", {"n": 1, "a": [{"b": math.inf}]}, ".a[].b"),
+            ("properties", {"n": 1, "a": [{"b": math.inf}]}, ".a[0].b"),
             ("properties", {"n": 1, "a": {"b:c": 1}}, ".a.b:c"),
             ("properties", 1, "root"),
-            ("hocon", {"n": "\x01", "a": [Decimal("1E+400")]}, ".a[]"),
-            ("yaml", {"a": [{1j}]}, ".a[]"),
+            ("hocon", {"n": "\x01", "a": [Decimal("1E+400")]}, ".a[0]"),
+            ("yaml", {"a": [{1j}]}, ".a[0]"),
         ],
     )
     def test_refusal_names_the_place(self, out: str, value: Any, place: str) -> None:

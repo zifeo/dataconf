@@ -309,7 +309,7 @@ Two audits of the code, one for bugs and one for soundness, led to these.
 | `_type` as an expected key | The law on unexpected keys |
 | The alphabetical order of subclasses | Out, it only orders messages |
 | Two classes of one name in one module | Out of the laws. An interface refuses them as ambiguous, unless the module holds one of them under that name, which a clause now says. A union takes the first. Prose of [dumping](decisions/dumping.md) |
-| `[]` for a list item in a path | Prose of [errors](decisions/errors.md) |
+| The position of a list item in a path | Out at first, and now a clause of the law on places |
 | The line and character of a HOCON syntax error | Row on the position in a text |
 | The exceptions of Python for access failures | The law on unreadable sources |
 | Formats that keep a null | Prose of [dumping](decisions/dumping.md), a consequence of the round trip |

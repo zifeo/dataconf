@@ -82,7 +82,7 @@ Running a notebook cell again, reloading a module and `slots=True` all make a cl
 
 A key can only decide if it is not dropped first, so an interface follows unions when unexpected keys are ignored.
 
-An interface that answers "nothing fits" leaves the user with one question, why the subclass they meant was refused. Pull request #10 collects the reasons, and `test_traits_failure` holds the message: a missing field for one subclass, an unexpected key for the other. A subclass with an incomplete annotation ends the load for the reason given above for unions.
+An interface that answers "nothing fits" leaves the user with one question, why the subclass they meant was refused. Pull request #10 collects the reasons, and `test_traits_failure` holds the message: a missing field for one subclass, an unexpected key for the other. A subclass with an incomplete annotation fails the load for the reason given above for unions.
 
 ## When several fit
 
@@ -119,5 +119,7 @@ The named subclass must still fit the object, and its refusal is given like any 
 A class may check its own fields, and raise where they make no sense together.
 
 **§ <a id="jkkcpx44y">jkkcpx44y</a> When the constructor of a dataclass raises an exception that is not one of dataconf, such as a `ValueError` in `__post_init__`, the load ends and the exception reaches the caller as it was raised.**
+
+- (a) If another value already failed the load, then the refusal gives its mistakes in place of the exception, as [hbq9eyf6r](errors.md#hbq9eyf6r) says.
 
 A plain field and an interface let such an error through, and only a union absorbed it. An optional section `K | None` then answered "expected one of K, NoneType" and the reason of the class was lost, and `K | Other` handed out an `Other` holding the very value that `K` forbids. Other validation libraries use such errors to tell the members of a union apart. That reading lost: the type of a value and its `_type` already choose the class, and an error of the class says that the chosen one is wrong. An exception of dataconf raised by the class counts as a refusal like any other, since nothing tells the two apart. `test_error_of_the_class_ends_the_load` holds a plain field, both unions and an interface.

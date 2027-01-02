@@ -36,7 +36,7 @@ _PYHOCON_LOCK = threading.RLock()
 
 
 def _tree(value: Any, path: str = "") -> Any:
-    # § kv8z0tn7w@ha8kb
+    # § kv8z0tn7w@cknw3
     if isinstance(value, Enum):
         return value
     if isinstance(value, MappingAbc):
@@ -44,7 +44,7 @@ def _tree(value: Any, path: str = "") -> Any:
         tree = {}
         # ConfigTree splits the keys it is asked for at their dots.
         for k, v in dict.items(value) if hocon else value.items():
-            # § one syfs37wmc@m5vh5, yfywyagwv.a@8t3sx
+            # § one syfs37wmc@3ew3r, yfywyagwv.a@5ha62
             key = k.strip('"') if hocon else _key_text(k, path)
             if key == "":
                 # § yfywyagwv.b@nhvzp
@@ -58,9 +58,9 @@ def _tree(value: Any, path: str = "") -> Any:
             tree[key] = _tree(v, f"{path}.{key}")
         return tree
     if isinstance(value, list):
-        return [_tree(v, f"{path}[]") for v in value]
+        return [_tree(v, f"{path}[{i}]") for i, v in enumerate(value)]
     if isinstance(value, tuple):
-        return tuple(_tree(v, f"{path}[]") for v in value)
+        return tuple(_tree(v, f"{path}[{i}]") for i, v in enumerate(value))
     return None if isinstance(value, NoneValue) else value
 
 

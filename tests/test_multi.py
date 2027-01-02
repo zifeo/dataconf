@@ -313,7 +313,7 @@ class TestMulti:
             "yaml": "m: [{'': 1}]",
             "toml": 'm = [{"" = 1}]',
         }.items():
-            with pytest.raises(ParseException, match=r"empty key at \.m\[\]$"):
+            with pytest.raises(ParseException, match=r"empty key at \.m\[0\]$"):
                 dataconf.string(text, ftype, loader=loader)
         for text in ('a = 1\n"" = 1', "a = 1\n. = 1"):
             with pytest.raises(ParseException, match="line 2"):
@@ -464,7 +464,7 @@ two: {a: 3, <<: [*more, *base]}
     def test_keys_with_same_text_form(self) -> None:
         with pytest.raises(ParseException, match="'1' at root$"):
             multi.dict({1: "a", "1": "b"})
-        with pytest.raises(ParseException, match=r"'1' at \.m\[\]\.n$"):
+        with pytest.raises(ParseException, match=r"'1' at \.m\[0\]\.n$"):
             multi.string("m:\n- n:\n    1: a\n    '1': b", loader=dataconf.YAML)
 
     def test_every_source(
