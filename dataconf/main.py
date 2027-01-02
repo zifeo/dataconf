@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import io
 import json
 import os
 import tomllib
@@ -10,16 +11,12 @@ from urllib.request import urlopen
 
 import pyparsing
 import tomli_w
-from pyhocon import ConfigFactory
-from pyhocon import HOCONConverter
-from pyhocon.config_parser import ConfigTree
-from pyhocon.exceptions import ConfigException
+from pyhocon.config_tree import ConfigTree
 from yaml import YAMLError
 from yaml import safe_dump
 from yaml import safe_load
 
 from dataconf import utils
-from dataconf.exceptions import MalformedConfigException
 from dataconf.exceptions import ParseException
 
 HOCON = 1
@@ -28,70 +25,101 @@ TOML = 3
 
 _LOADERS = {
     "hocon": HOCON,
+    "json": HOCON,
     "yaml": YAML,
     "yml": YAML,
     "toml": TOML,
+    # § one bxztamats.a@mkfya
+    "properties": HOCON,
 }
 
 
+_OUT_FORMATS = ("hocon", "yaml", "json", "properties", "toml")
+
+
 def _normalize_loader(loader):
+    # § yd9mb381c@t9dw4
     if isinstance(loader, str):
-        return _LOADERS.get(loader.lower(), loader)
+        loader = _LOADERS.get(loader.lower())
+    if loader not in (HOCON, YAML, TOML):
+        # § yd9mb381c.a@03c3d
+        raise ParseException(f"loader must be one of: {', '.join(_LOADERS)}")
     return loader
 
 
-def _stringify_keys(obj: Any) -> Any:
-    if isinstance(obj, Mapping):
-        return {
-            k if isinstance(k, str) else str(k): _stringify_keys(v)
-            for k, v in obj.items()
-        }
-    if isinstance(obj, list):
-        return [_stringify_keys(v) for v in obj]
-    return obj
+def _loader_for(loader, path: str = ""):
+    # § one j4t8kh8qb@y2sr0
+    if loader is not None:
+        return _normalize_loader(loader)
+    # § j4t8kh8qb.a@1q8kr
+    lowered = path.lower()
+    if lowered.endswith((".yaml", ".yml")):
+        return YAML
+    if lowered.endswith(".toml"):
+        return TOML
+    # § end j4t8kh8qb.a
+    # § one j4t8kh8qb.b@dj6dr
+    return HOCON
 
 
-def _hocon_parse(fn, *args, **kwargs):
+def _decode(data: bytes) -> str:
+    # § hzfwt46w3@h3gwd
     try:
-        return fn(*args, **kwargs)
-    except pyparsing.ParseBaseException as e:
-        raise MalformedConfigException(
-            f'parsing failure line {e.lineno} character {e.col}, got "{e.line}"'
-        )
-    except ConfigException as e:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        # § yk3gh9k5v.c@mpm33
         raise ParseException(str(e)) from e
 
 
-def _yaml_load(data):
+def _hocon_parse(s: str, basedir: str | None):
+    # § yk3gh9k5v@gwab1
     try:
-        return safe_load(data)
-    except YAMLError as e:
+        # § one rmpjdhqng.a@ea3nd
+        return utils._parse_hocon(s, basedir)
+    except pyparsing.ParseBaseException as e:
+        # § one ky5cfc0qb.b@yzhf9
+        place = f'line {e.lineno} character {e.col}, got "{e.line}"'
+        # § one yk3gh9k5v.a@tf335
+        raise ParseException(f"parsing failure {place}") from e
+    except utils._HOCON_ERRORS as e:
+        # § yk3gh9k5v.b@v05t2
+        raise ParseException(str(e)) from e
+
+
+def _yaml_load(s: str, name: str | None):
+    stream = s
+    if name is not None:
+        # PyYAML names a stream in its messages, and quotes a text.
+        stream = io.StringIO(s)
+        stream.name = name
+    # § one yk3gh9k5v.a@6eb1e
+    try:
+        return safe_load(stream)
+    # PyYAML lets the last three out of the scalars it builds, such as 2020-13-45.
+    except (YAMLError, ValueError, LookupError, AttributeError) as e:
+        # § ky5cfc0qb.b@27vhq
         raise ParseException(str(e)) from e
 
 
 def _toml_loads(s: str):
+    # § one yk3gh9k5v.a@tm427
     try:
         return tomllib.loads(s)
-    except tomllib.TOMLDecodeError as e:
+    except ValueError as e:
+        # § ky5cfc0qb.b@4a7hq
         raise ParseException(str(e)) from e
 
 
-def _toml_load(f):
-    try:
-        return tomllib.load(f)
-    except tomllib.TOMLDecodeError as e:
-        raise ParseException(str(e)) from e
-
-
+# § fdq8qwg3a@4z2bz
 def parse(
     conf: ConfigTree, clazz, strict: bool = True, ignore_unexpected: bool = False
-):
-    try:
-        return utils.__parse(conf, clazz, "", strict, ignore_unexpected)
-    except pyparsing.ParseSyntaxException as e:
-        raise MalformedConfigException(
-            f'parsing failure line {e.lineno} character {e.col}, got "{e.line}"'
-        )
+) -> Any:
+    # § qx24fhf67@xm7p8
+    return _fill(utils._tree(conf), clazz, strict, ignore_unexpected)
+
+
+def _fill(tree: Any, clazz, strict: bool, ignore_unexpected: bool) -> Any:
+    return utils.__parse(tree, clazz, "", strict, ignore_unexpected)
 
 
 def env_vars_parse(*args, **kwargs):
@@ -102,173 +130,233 @@ def cli_parse(*args, **kwargs):
     return utils.__cli_parse(*args, **kwargs)
 
 
+def _check_options(kwargs) -> None:
+    # § x5499e2rc@yqdjy
+    unknown = kwargs.keys() - {"strict", "ignore_unexpected"}
+    if unknown:
+        raise TypeError(f"unknown option(s): {', '.join(sorted(unknown))}")
+
+
 class Multi:
-    def __init__(self, confs: list[ConfigTree], strict: bool = True, **kwargs) -> None:
+    def __init__(self, confs: list[Any], strict: bool = True, **kwargs) -> None:
         self.confs = confs
         self.strict = strict
         self.kwargs = kwargs
 
-    def _next(self, conf: ConfigTree, kwargs: dict) -> "Multi":
+    def _next(self, conf: Any, kwargs: dict) -> "Multi":
+        # § v0hqntrnc@vpn8a
+        wrote_strict = kwargs.get("strict", self.kwargs.get("wrote_strict", False))
         strict = kwargs.pop("strict", self.strict)
         ignore = kwargs.pop(
             "ignore_unexpected", self.kwargs.get("ignore_unexpected", False)
         )
-        return Multi(self.confs + [conf], strict, ignore_unexpected=ignore)
+        # § end v0hqntrnc
+        # § one cd16kcq1b@2ztwk, yd1z0yvs1@t24nv
+        return Multi(
+            self.confs + [conf],
+            strict,
+            ignore_unexpected=ignore,
+            wrote_strict=wrote_strict,
+        )
+
+    def _relax(self, kwargs: dict, step: str) -> None:
+        # § hvzt0ease@gcre0
+        if "strict" not in kwargs:
+            if self.kwargs.get("wrote_strict"):
+                # § v0hqntrnc.a@z31hr
+                raise TypeError(
+                    f"an earlier step has strict=True, and `{step}` turns strict mode off: pass `strict` to `{step}` to decide"
+                )
+            kwargs["strict"] = False
 
     def env(self, prefix: str, **kwargs) -> "Multi":
-        data = env_vars_parse(prefix, os.environ)
-        kwargs.setdefault("strict", False)
-        return self.dict(data, **kwargs)
+        _check_options(kwargs)
+        if not prefix:
+            # § cxt66n395.b@y3jkp
+            raise ParseException(
+                "`env` needs a prefix, which keeps the variables of other programs out of the config. "
+                f"Pass {utils.UNPREFIXED!r} as the prefix to read every variable of the process"
+            )
+        self._relax(kwargs, "env")
+        return self.dict(env_vars_parse(prefix, os.environ), **kwargs)
 
     def dict(self, obj: dict[str, Any], **kwargs) -> "Multi":
+        _check_options(kwargs)
         if obj is None:
             obj = {}
-        conf = ConfigFactory.from_dict(_stringify_keys(obj))
+        # § one rmpjdhqng.a@xrbxg
+        conf = utils._tree(obj)
         return self._next(conf, kwargs)
 
-    def string(self, s: str, loader: str = HOCON, **kwargs) -> "Multi":
-        loader = _normalize_loader(loader)
+    def _text(
+        self,
+        s: str,
+        loader: int,
+        kwargs: dict,
+        basedir: str | None = None,
+        name: str | None = None,
+    ) -> "Multi":
         if loader == YAML:
-            data = _yaml_load(s)
+            data = _yaml_load(s, name)
+            # § one je1f7z430@j6wx9
             return self.dict({} if data is None else data, **kwargs)
 
         if loader == TOML:
-            data = _toml_loads(s)
-            return self.dict(data, **kwargs)
+            return self.dict(_toml_loads(s), **kwargs)
 
-        stripped = s.lstrip()
-        if stripped[:1] in "{[":
-            try:
-                data = json.loads(s)
-            except json.JSONDecodeError:
-                data = None
-            else:
-                if isinstance(data, Mapping):
-                    return self.dict(data, **kwargs)
+        return self._next(_hocon_parse(s, basedir), kwargs)
 
-        conf = _hocon_parse(ConfigFactory.parse_string, s)
-        return self._next(conf, kwargs)
+    def string(self, s: str, loader: str | int | None = None, **kwargs) -> "Multi":
+        _check_options(kwargs)
+        return self._text(s, _loader_for(loader), kwargs)
 
-    def url(self, uri: str, timeout: int = 10, **kwargs) -> "Multi":
+    def url(
+        self,
+        uri: str,
+        timeout: int = 10,
+        loader: str | int | None = None,
+        **kwargs,
+    ) -> "Multi":
+        _check_options(kwargs)
         parsed = urlparse(uri)
+        # § chmvpwf6r@kxpzw
         if parsed.scheme == "file" and parsed.query:
+            # § chmvpwf6r.d@rgsbv
             raise ParseException("file URLs with a query string are not supported")
-        path = parsed.path.lower().rstrip("/")
-        loader = _normalize_loader(kwargs.pop("loader", None))
-        if loader == YAML or (loader is None and path.endswith((".yaml", ".yml"))):
-            with contextlib.closing(urlopen(uri, timeout=timeout)) as fd:
-                s = fd.read().decode("utf-8")
-            return self.string(s, loader=YAML, **kwargs)
-
-        if loader == TOML or (loader is None and path.endswith(".toml")):
-            with contextlib.closing(urlopen(uri, timeout=timeout)) as fd:
-                s = fd.read().decode("utf-8")
-            return self.string(s, loader=TOML, **kwargs)
-
-        conf = _hocon_parse(
-            ConfigFactory.parse_URL, uri, timeout=timeout, required=True
+        # § one j4t8kh8qb.c@5tsw3
+        loader = _loader_for(loader, parsed.path.rstrip("/"))
+        # § chmvpwf6r.b@b3tnp
+        # § one hj6ay6kah.a@ymnnk
+        response = urlopen(
+            uri,
+            # § one hj6ay6kah@4s9mv
+            timeout=timeout,
         )
-        return self._next(conf, kwargs)
+        with contextlib.closing(response) as fd:
+            s = _decode(fd.read())
+        # § end chmvpwf6r.b
+        # § end chmvpwf6r
+        return self._text(s, loader, kwargs, basedir=os.path.dirname(uri))
 
     def file(
         self,
-        path: str,
-        loader: str | None = None,
+        path: str | os.PathLike[str],
+        loader: str | int | None = None,
         allow_missing: bool = False,
         **kwargs,
     ) -> "Multi":
-        if allow_missing and not os.path.exists(path):
-            return self.dict({}, **kwargs)
-
-        loader = _normalize_loader(loader)
-        lowered = path.lower()
-        if loader == YAML or (loader is None and lowered.endswith((".yaml", ".yml"))):
-            with open(path, "r") as f:
-                data = _yaml_load(f)
-            return self.dict({} if data is None else data, **kwargs)
-
-        if loader == TOML or (loader is None and lowered.endswith(".toml")):
+        _check_options(kwargs)
+        # § one hz0222ad1@wn7br
+        path = os.fspath(path)
+        if loader is not None:
+            loader = _normalize_loader(loader)
+        # § one chmvpwf6r@88dbm
+        try:
             with open(path, "rb") as f:
-                data = _toml_load(f)
-            return self.dict(data, **kwargs)
-
-        conf = _hocon_parse(ConfigFactory.parse_file, path)
-        return self._next(conf, kwargs)
+                data = f.read()
+        except (OSError, ValueError) as e:
+            # § chmvpwf6r.c@ps19c
+            # No file has the name when it is too long, loops or holds a null byte.
+            # A directory without access hides whether the file exists.
+            absent = not (isinstance(e, PermissionError) or os.path.exists(path))
+            if not (allow_missing and absent):
+                # § chmvpwf6r.a@6ynfd
+                raise
+            return self.dict({}, **kwargs)
+        loader = _loader_for(loader, path)
+        return self._text(
+            _decode(data), loader, kwargs, basedir=os.path.dirname(path), name=path
+        )
 
     def cli(self, argv: list[str], **kwargs) -> "Multi":
-        data = cli_parse(argv)
-        return self.dict(data, **kwargs)
+        _check_options(kwargs)
+        self._relax(kwargs, "cli")
+        return self.dict(cli_parse(argv), **kwargs)
 
-    def on(self, clazz: type):
-        if not self.confs:
-            conf = ConfigTree({})
-        else:
-            conf = copy.deepcopy(self.confs[0])
-            for nxt in self.confs[1:]:
-                conf = ConfigTree.merge_configs(conf, nxt)
-        return parse(
+    def on(self, clazz: type) -> Any:
+        # § one cd16kcq1b@d1pgq, yd1z0yvs1.a@v7zza
+        conf = utils._layer(copy.deepcopy(self.confs))
+        # § one rmpjdhqng@h4f4q, v0hqntrnc@esymq
+        return _fill(
             conf,
             clazz,
             self.strict,
-            ignore_unexpected=self.kwargs.get("ignore_unexpected", False),
+            self.kwargs.get("ignore_unexpected", False),
         )
 
 
 multi = Multi([])
 
 
-def env(prefix: str, clazz: type, **kwargs):
+def env(prefix: str, clazz: type, **kwargs) -> Any:
     return multi.env(prefix, **kwargs).on(clazz)
 
 
-def dict(obj: dict[str, Any], clazz: type, **kwargs):
+# silcrow:technical
+def dict(obj: dict[str, Any], clazz: type, **kwargs) -> Any:
     return multi.dict(obj, **kwargs).on(clazz)
 
 
-def string(s: str, clazz: type, **kwargs):
+def string(s: str, clazz: type, **kwargs) -> Any:
     return multi.string(s, **kwargs).on(clazz)
 
 
-def url(uri: str, clazz: type, **kwargs):
+def url(uri: str, clazz: type, **kwargs) -> Any:
     return multi.url(uri, **kwargs).on(clazz)
 
 
-def file(path: str, clazz: type, **kwargs):
+def file(path: str | os.PathLike[str], clazz: type, **kwargs) -> Any:
     return multi.file(path, **kwargs).on(clazz)
 
 
-def cli(argv: list[str], clazz: type, **kwargs):
+def cli(argv: list[str], clazz: type, **kwargs) -> Any:
     return multi.cli(argv, **kwargs).on(clazz)
 
 
-def load(path: str, clazz: type, **kwargs):
+def load(path: str | os.PathLike[str], clazz: type, **kwargs) -> Any:
+    # § vec8s27q6@7vh40
     return file(path, clazz, **kwargs)
 
 
-def loads(s: str, clazz: type, **kwargs):
+def loads(s: str, clazz: type, **kwargs) -> Any:
+    # § vec8s27q6@t16ff
     return string(s, clazz, **kwargs)
 
 
-def dump(file: str, instance: object, out: str):
-    with open(file, "w") as f:
-        f.write(dumps(instance, out=out))
+def dump(file: str | os.PathLike[str], instance: object, out: str | int):
+    # § hw7x6r9mt@gz0bn
+    try:
+        # § one zhqjzbth0.b@m1n0k
+        data = dumps(instance, out=out).encode("utf-8")
+    except UnicodeEncodeError as e:
+        # § vrzeva34k.h@tzapn
+        raise ParseException(f"UTF-8 cannot hold a text of the dump: {e}") from e
+    # § one vec8s27q6@yhg2m
+    with open(file, "wb") as f:
+        f.write(data)
 
 
-def dumps(instance: object, out: str):
-    conf = utils.__generate(instance, "")
-    fmt = (out or "").lower()
+def dumps(instance: object, out: str | int):
+    # § fej8fb9g8@pkvka
+    if isinstance(out, int):
+        # § fej8fb9g8.b@txsvr
+        out = {HOCON: "hocon", YAML: "yaml", TOML: "toml"}.get(out)
+    fmt = out.lower() if isinstance(out, str) else None
+    # § one fej8fb9g8.a@wmkt5
+    if fmt not in _OUT_FORMATS:
+        raise ParseException(f"out format must be one of: {', '.join(_OUT_FORMATS)}")
+    conf = utils.__generate(instance, "", fmt)
+    # § vec8s27q6@rff4t
     if fmt == "hocon":
-        if not utils._hocon_safe_keys(conf):
-            return json.dumps(utils._plain(conf), indent=2, ensure_ascii=False) + "\n"
-        return HOCONConverter.to_hocon(conf)
+        return utils.__to_hocon(conf)
     if fmt == "yaml":
-        return safe_dump(utils._plain(conf), sort_keys=False)
+        return safe_dump(conf, sort_keys=False)
     if fmt == "json":
-        return json.dumps(utils._plain(conf), indent=2, ensure_ascii=False) + "\n"
+        return json.dumps(conf, indent=2, ensure_ascii=False) + "\n"
     if fmt == "properties":
-        return utils.__to_properties(utils._plain(conf))
-    if fmt == "toml":
-        return tomli_w.dumps(utils.__to_toml(conf))
-    raise ParseException(
-        "out format must be one of: hocon, yaml, json, properties, toml"
-    )
+        return utils.__to_properties(conf)
+    # § end vec8s27q6
+    if not isinstance(conf, Mapping):
+        # § vrzeva34k.g@2dbe3
+        raise ParseException(f"TOML cannot encode {type(conf)} at root")
+    return tomli_w.dumps(conf)

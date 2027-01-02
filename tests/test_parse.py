@@ -1,14 +1,32 @@
+import copy
 import os
+import re
+import sys
+import threading
+import typing
+from abc import ABC
+from abc import abstractmethod
+from collections.abc import Mapping
+from collections.abc import MutableMapping
+from dataclasses import InitVar
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import make_dataclass
 from datetime import UTC
+from datetime import date
 from datetime import datetime
+from datetime import time
 from datetime import timedelta
 from enum import Enum
 from enum import IntEnum
 from pathlib import Path
+from typing import Annotated
 from typing import Any
+from typing import Final
 from typing import Literal
+from typing import NewType
+from typing import Union
+from uuid import UUID
 
 import pytest
 from dateutil.relativedelta import relativedelta
@@ -1013,3 +1031,1104 @@ class TestParser:
             literal: "d"
             """
             loads(config_string, Something, loader=dataconf.YAML)
+
+
+@dataclass
+class Leaf:
+    a: int = 1
+
+
+@dataclass
+class Shape:
+    """Loads in every case where its default instance is kept as it is."""
+
+    a: str
+    computed: int = field(init=False, default=9)
+    numbers: dict[int, int] = field(default_factory=lambda: {1: 2})
+    dotted: dict[str, int] = field(default_factory=lambda: {"a.b": 1})
+    seed: InitVar[int] = 0
+
+
+class Base:
+    pass
+
+
+@dataclass
+class First(Base):
+    x: int
+
+
+@dataclass
+class Second(Base):
+    x: int
+
+
+class Coded:
+    pass
+
+
+@dataclass
+class Area(Coded):
+    area_code: int
+
+
+@dataclass
+class SubLeaf(Leaf):
+    b: int = 2
+
+
+@dataclass
+class TwinLeaf(Leaf):
+    pass
+
+
+@dataclass
+class Holder:
+    held: Leaf
+
+
+@dataclass
+class Chicken:
+    egg: "Egg"
+
+
+@dataclass
+class Egg:
+    chicken: Chicken
+
+
+class TestDataclasses:
+    @pytest.mark.parametrize(
+        "ftype,value",
+        [
+            (Shape, Shape("x")),
+            (Leaf, SubLeaf()),
+            (Base, First(1)),
+            (list[Base], [First(1)]),
+            (dict[str, Base], {"k": First(1)}),
+            (Base | None, First(1)),
+        ],
+    )
+    def test_default_instance_is_kept(self, ftype: Any, value: Any) -> None:
+        A = make_dataclass(
+            "A", [("v", ftype, field(default_factory=lambda: copy.deepcopy(value)))]
+        )
+        assert loads("", A).v == value
+
+    @pytest.mark.parametrize("ftype", [Any, dict[str, int], dict[str, int] | None])
+    def test_default_instance_of_another_type_is_read_as_data(self, ftype: Any) -> None:
+        A = make_dataclass("A", [("v", ftype, field(default_factory=Leaf))])
+        assert loads("", A).v == {"a": 1}
+
+    def test_default_instance_is_read_as_data(self) -> None:
+        @dataclass(frozen=True)
+        class Every:
+            d: timedelta = "P1D"
+
+        @dataclass
+        class Nested:
+            every: Every = Every()
+            items: list[Every] = field(default_factory=lambda: [Every()])
+            named: dict[str, Every] = field(default_factory=lambda: {"k": Every()})
+            data: dict[str, int] = field(default_factory=Leaf)
+            other: Any = field(default_factory=Leaf)
+
+        @dataclass
+        class A:
+            n: Nested = field(default_factory=Nested)
+
+        day = Every(timedelta(days=1))
+        expected = Nested(day, [day], {"k": day}, {"a": 1}, {"a": 1})
+        assert loads("", A) == A(expected)
+        assert Every().d == "P1D"
+
+    def test_default_instance_that_cannot_be_copied(self) -> None:
+        class Part:
+            pass
+
+        @dataclass
+        class Client(Part):
+            a: int = 1
+
+            def __post_init__(self) -> None:
+                self.lock = threading.Lock()
+
+        for ftype in (Client, Part):
+            A = make_dataclass("A", [("v", ftype, field(default_factory=Client))])
+            assert loads("", A).v == Client()
+
+    def test_default_instance_with_an_init_var(self) -> None:
+        @dataclass
+        class Conn:
+            secret: InitVar[str]
+            token: str = ""
+
+            def __post_init__(self, secret: str) -> None:
+                self.token = secret.upper()
+
+        A = make_dataclass("A", [("v", Conn, field(default_factory=lambda: Conn("x")))])
+        assert loads("", A).v.token == "X"
+
+    def test_default_instance_with_an_untyped_collection(self) -> None:
+        Bare = make_dataclass("Bare", [("xs", list, field(default_factory=list))])
+        A = make_dataclass("A", [("v", Bare, field(default_factory=Bare))])
+        with pytest.raises(MissingTypeException, match=r"\.v\.xs"):
+            loads("", A)
+
+    def test_default_instance_is_not_shared(self) -> None:
+        @dataclass(frozen=True)
+        class Read:
+            tags: list[str]
+
+        @dataclass(frozen=True)
+        class Kept:
+            tags: list[str]
+            computed: int = field(init=False, default=1)
+
+        @dataclass
+        class A:
+            read: Read = Read(["a"])
+            kept: Kept = Kept(["a"])
+
+        got = loads("", A)
+        got.read.tags.append("changed")
+        got.kept.tags.append("changed")
+        assert loads("", A) == A(Read(["a"]), Kept(["a"]))
+
+        Held = make_dataclass("Held", [("v", tuple[Read, ...], (Read(["a"]),))])
+        loads("", Held).v[0].tags.append("changed")
+        assert loads("", Held).v == (Read(["a"]),)
+
+    @pytest.mark.parametrize(
+        "ftype,value,place",
+        [
+            (Leaf, Leaf("8080"), ".v.a"),
+            (Leaf | None, Leaf("8080"), ".v.a"),
+            (Base, First("8080"), ".v.x"),
+            (list[Leaf], [Leaf("8080")], ".v[].a"),
+            (dict[str, Base], {"k": First("8080")}, ".v.k.x"),
+            (Shape, Shape(8080), ".v.a"),
+            (Holder, Holder(Leaf("8080")), ".v.held.a"),
+            (Holder, Holder(Leaf(None)), ".v.held.a"),
+        ],
+    )
+    def test_default_instance_with_a_wrong_value(
+        self, ftype: Any, value: Any, place: str
+    ) -> None:
+        A = make_dataclass("A", [("v", ftype, field(default_factory=lambda: value))])
+        with pytest.raises(TypeConfigException, match=re.escape(f" at {place}, got")):
+            loads("", A)
+
+    @pytest.mark.parametrize(
+        "ftype,value",
+        [
+            (Leaf, TwinLeaf()),
+            (Leaf | None, TwinLeaf()),
+            (Holder, Holder(TwinLeaf())),
+            (Holder, Holder(SubLeaf())),
+            (list[Leaf], [TwinLeaf()]),
+            (First | Second, Second(1)),
+            (dict[str, int] | First, First(1)),
+        ],
+    )
+    def test_default_instance_keeps_its_class(self, ftype: Any, value: Any) -> None:
+        A = make_dataclass("A", [("v", ftype, field(default_factory=lambda: value))])
+        for ignore_unexpected in (False, True):
+            got = loads("", A, ignore_unexpected=ignore_unexpected).v
+            assert got == value
+            assert repr(got) == repr(value)
+
+    def test_default_instance_that_its_constructor_cannot_rebuild(self) -> None:
+        @dataclass
+        class Conn:
+            secret: InitVar[str] = ""
+            every: timedelta = "P1D"
+            token: str = field(init=False)
+
+            def __post_init__(self, secret: str) -> None:
+                self.token = secret.upper()
+
+        A = make_dataclass("A", [("v", Conn, field(default_factory=lambda: Conn("x")))])
+        got = loads("", A).v
+        assert (got.token, got.every) == ("X", timedelta(days=1))
+
+    def test_default_instance_of_a_class_with_its_own_constructor(self) -> None:
+        @dataclass
+        class Own(Coded):
+            every: timedelta
+
+            def __init__(self, text: Any) -> None:
+                self.every = text
+
+        for ftype in (Own, Coded, Own | None):
+            fields = [("v", ftype, field(default_factory=lambda: Own("P1D")))]
+            got = loads("", make_dataclass("A", fields)).v
+            assert (type(got), got.every) == (Own, timedelta(days=1))
+
+        A = make_dataclass("A", [("v", Own, field(default_factory=lambda: Own(1)))])
+        with pytest.raises(TypeConfigException, match=r" at \.v\.every, got"):
+            loads("", A)
+
+    def test_default_instance_read_as_data_keeps_computed_fields(self) -> None:
+        @dataclass
+        class Part:
+            a: int = 1
+            computed: int = field(init=False, default=9)
+
+        @dataclass
+        class Whole:
+            part: Part = field(default_factory=Part)
+
+        data = {"a": 1, "computed": 9}
+        for ftype, factory, expected in (
+            (Any, Part, data),
+            (dict[str, int], Part, data),
+            (Any, Whole, {"part": data}),
+            (Any, lambda: [Part()], [data]),
+        ):
+            A = make_dataclass("A", [("v", ftype, field(default_factory=factory))])
+            assert loads("", A).v == expected
+
+    @pytest.mark.parametrize("ftype", [Base, First, First | None])
+    def test_instance_given_through_dict(self, ftype: Any) -> None:
+        assert dataconf.dict({"v": First(1)}, dict[str, ftype]) == {"v": First(1)}
+
+    def test_initvar_follows_the_rules_of_a_field(self) -> None:
+        @dataclass
+        class A:
+            a_b: InitVar[int]
+            opt: InitVar[int | None]
+            seen: list = field(init=False, default_factory=list)
+
+            def __post_init__(self, a_b: int, opt: int | None) -> None:
+                self.seen = [a_b, opt]
+
+        assert dataconf.dict({"a_b": 1, "opt": 2}, A).seen == [1, 2]
+        assert dataconf.dict({"a-b": 1}, A).seen == [1, None]
+        with pytest.raises(TypeConfigException, match=r"\.a_b"):
+            dataconf.dict({"a_b": "text"}, A)
+        with pytest.raises(MalformedConfigException, match='"a_b"'):
+            dataconf.dict({}, A)
+
+        @dataclass
+        class Holder:
+            n: A
+
+        with pytest.raises(MalformedConfigException, match="implicitly created"):
+            dataconf.dict({}, Holder)
+
+    def test_absent_initvar_takes_its_default_as_written(self) -> None:
+        @dataclass
+        class A:
+            x: InitVar[Leaf] = None
+            d: InitVar[timedelta] = "P1D"
+            seen: list = field(init=False, default_factory=list)
+
+            def __post_init__(self, x: Any, d: Any) -> None:
+                self.seen = [x, d]
+
+        assert loads("", A).seen == [None, "P1D"]
+        with pytest.raises(TypeConfigException, match=r"\.x"):
+            loads("x = null", A)
+
+    def test_absent_dataclass_is_built_from_its_defaults(self) -> None:
+        @dataclass
+        class Nested:
+            opt: int | None
+            a: int = None
+
+        @dataclass
+        class A:
+            b: Nested
+
+        assert loads("", A) == A(b=Nested(opt=None, a=None))
+        with pytest.raises(TypeConfigException, match=r"\.b\.a"):
+            loads("b {}", A)
+
+    def test_absent_sections_at_any_depth(self) -> None:
+        @dataclass
+        class Db:
+            pool: Leaf
+            name: str | None
+
+        App = make_dataclass("App", [("db", Db)])
+        Top = make_dataclass("Top", [("app", App)])
+        assert loads("", Top) == Top(App(Db(Leaf(), None)))
+
+        Deep = make_dataclass("Deep", [("held", make_dataclass("H", [("f", First)]))])
+        with pytest.raises(
+            MalformedConfigException, match=r'at \.held, no field "f" .*First'
+        ):
+            loads("", Deep)
+
+    def test_class_that_requires_itself(self) -> None:
+        with pytest.raises(MalformedConfigException, match="requires itself"):
+            loads("", Chicken)
+        with pytest.raises(MalformedConfigException, match=r"at \.egg.*itself"):
+            loads("egg {}", Chicken)
+
+    def test_null_is_present(self) -> None:
+        @dataclass
+        class A:
+            v: str | None = "x"
+
+        @dataclass
+        class B:
+            a: int = 1
+
+        assert loads("", A) == A(v="x")
+        assert loads("v = null", A) == A(v=None)
+        with pytest.raises(TypeConfigException, match=r"\.a"):
+            loads("a = null", B)
+
+    def test_list_root(self) -> None:
+        assert loads("[{a = 1}]", list[Leaf]) == [Leaf(1)]
+        assert loads("- 1\n- 2", list[int], loader=dataconf.YAML) == [1, 2]
+
+    @pytest.mark.parametrize(
+        "ftype,expected",
+        [
+            (Final[int | None], None),
+            (NewType("Opt", int | None), None),
+            (Final[Leaf], Leaf()),
+            (NewType("LeafName", Leaf), Leaf()),
+        ],
+    )
+    def test_absent_field_with_wrapped_type(self, ftype: Any, expected: Any) -> None:
+        A = make_dataclass("A", [("v", ftype)])
+        assert loads("", A).v == expected
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695")
+    def test_absent_field_with_alias(self) -> None:
+        from typing import TypeAliasType
+
+        Opt = TypeAliasType("Opt", int | None)
+        A = make_dataclass(
+            "A",
+            [
+                ("opt", Opt),
+                ("nested", Union[Opt, str]),  # noqa: UP007
+                ("leaf", TypeAliasType("LeafName", Leaf)),
+            ],
+        )
+        assert loads("", A) == A(opt=None, nested=None, leaf=Leaf())
+
+    def test_annotated_type_behind_another_name(self) -> None:
+        Port = NewType("Port", Annotated[int, "a port"])
+
+        @dataclass
+        class A:
+            port: Port
+            ports: list[Port]
+            given: InitVar[Annotated[int, "x"]]
+            absent: InitVar[Annotated[int | None, "x"]]
+            seen: list = field(init=False, default_factory=list)
+
+            def __post_init__(self, given: int, absent: int | None) -> None:
+                self.seen = [given, absent]
+
+        got = dataconf.dict({"port": 1, "ports": [2], "given": 3}, A)
+        assert (got.port, got.ports, got.seen) == (1, [2], [3, None])
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695")
+    def test_annotated_type_behind_an_alias(self) -> None:
+        from typing import TypeAliasType
+
+        Port = TypeAliasType("Port", Annotated[int, "a port"])
+        A = make_dataclass("A", [("port", Port), ("ports", list[Port])])
+        assert dataconf.dict({"port": 1, "ports": [2]}, A) == A(1, [2])
+
+
+class Level(Enum):
+    LOW = 1
+    HIGH = 2
+
+
+class TestValues:
+    def test_milliseconds(self) -> None:
+        for ftype in (timedelta, relativedelta):
+            assert loads("x = 100ms", dict[str, ftype]) == {
+                "x": ftype(microseconds=100_000)
+            }
+        assert dataconf.dict(
+            {"x": timedelta(days=1, hours=2)}, dict[str, relativedelta]
+        ) == {"x": relativedelta(days=1, hours=2)}
+
+    @pytest.mark.parametrize("text", ["P1.5Y", "P0.5M"])
+    def test_fractional_calendar_units(self, text: str) -> None:
+        with pytest.raises(ParseException, match=rf"\.x.*{text}"):
+            dataconf.dict({"x": text}, dict[str, relativedelta])
+
+    def test_offset_is_kept(self) -> None:
+        offset = timedelta(hours=1)
+        text = "2000-01-01T20:00:00"
+        for conf, loader in (
+            ('v = "{}"', dataconf.HOCON),
+            ("v = {}", dataconf.TOML),
+            ("v: {}", dataconf.YAML),
+        ):
+            aware = loads(
+                conf.format(f"{text}+01:00"), dict[str, datetime], loader=loader
+            )
+            assert aware["v"].replace(tzinfo=None) == datetime(2000, 1, 1, 20)
+            assert aware["v"].utcoffset() == offset
+            naive = loads(conf.format(text), dict[str, datetime], loader=loader)
+            assert naive == {"v": datetime(2000, 1, 1, 20)}
+
+        aware = loads('v = "20:00:00+01:00"', dict[str, time])["v"]
+        assert aware.replace(tzinfo=None) == time(20)
+        assert aware.utcoffset() == offset
+        assert loads('v = "20:00:00"', dict[str, time]) == {"v": time(20)}
+
+    def test_fractional_days(self) -> None:
+        assert dataconf.dict({"x": "P1.5D"}, dict[str, relativedelta]) == {
+            "x": relativedelta(days=1, hours=12)
+        }
+
+    @pytest.mark.parametrize(
+        "clazz",
+        [list, typing.List, tuple, typing.Tuple, dict, typing.Dict]  # noqa: UP006
+        + [Mapping, typing.Mapping, MutableMapping, typing.MutableMapping],
+    )
+    def test_bare_collection(self, clazz: Any) -> None:
+        for ftype in (clazz, Union[clazz, str]):  # noqa: UP007
+            for value in ({}, {"a": 1}):
+                with pytest.raises(MissingTypeException, match=r"at \.v"):
+                    dataconf.dict({"v": value}, dict[str, ftype])
+
+        A = make_dataclass("A", [("v", Union[clazz, str, None], None)])  # noqa: UP007
+        assert loads("", A).v is None
+        assert loads("v = null", A).v is None
+        assert loads("v = text", A).v == "text"
+
+    def test_bare_sequence(self) -> None:
+        for ftype in (list, tuple, typing.Tuple, list | None):  # noqa: UP006
+            for value in ([], [1], (1,)):
+                with pytest.raises(MissingTypeException, match=r"at \.v"):
+                    dataconf.dict({"v": value}, dict[str, ftype])
+        assert dataconf.dict({"v": [1]}, dict[str, Mapping | list[int]]) == {"v": [1]}
+
+    @pytest.mark.parametrize(
+        "ftype,text",
+        [
+            (date, "nope"),
+            (time, "nope"),
+            (time, "20000230"),
+            (time, "1275"),
+            (time, "2561"),
+            (UUID, "nope"),
+            (bytes, "\ud800"),
+            (date, "9999-12-31T24:00:00"),
+            (time, "9999-12-31T24:00:00"),
+            (datetime, "9999-12-31T24:00:00"),
+            (timedelta, "P99999999999D"),
+            (relativedelta, "P99999999999D"),
+        ],
+    )
+    def test_text_that_spells_no_value(self, ftype: Any, text: str) -> None:
+        with pytest.raises(ParseException, match=r"at \.v"):
+            dataconf.dict({"v": text}, dict[str, ftype])
+
+    def test_digits_of_a_time_and_of_a_day(self) -> None:
+        for text, expected in (
+            ("200001", time(20, 0, 1)),
+            ("T200001.5", time(20, 0, 1, 500_000)),
+        ):
+            assert dataconf.dict({"v": text}, dict[str, time]) == {"v": expected}
+
+    @pytest.mark.parametrize(
+        "ftype,text",
+        [
+            (date, "2000-01-01T20:00:00"),
+            (date, "2000-01-01T00:00:00"),
+            (time, "20000101"),
+            (time, "2000-01-01"),
+            (time, "20000101T203000"),
+            (time, "2000-01-01T20:30:00"),
+        ],
+    )
+    def test_date_or_time_that_holds_more(self, ftype: Any, text: str) -> None:
+        with pytest.raises(ParseException, match=r"at \.v"):
+            dataconf.dict({"v": text}, dict[str, ftype])
+        if "-" in text:
+            with pytest.raises(TypeConfigException, match=r"at \.v"):
+                loads(f"v = {text}", dict[str, ftype], loader=dataconf.TOML)
+
+    def test_date_or_datetime(self) -> None:
+        for loader, conf in (
+            (dataconf.TOML, "v = [2000-01-01, 2000-01-01T20:00:00]"),
+            (dataconf.HOCON, 'v = ["2000-01-01", "2000-01-01T20:00:00"]'),
+        ):
+            assert loads(conf, dict[str, list[date | datetime]], loader=loader) == {
+                "v": [date(2000, 1, 1), datetime(2000, 1, 1, 20)]
+            }
+
+    @pytest.mark.parametrize("ftype", [date, datetime])
+    def test_date_names_its_day(self, ftype: Any) -> None:
+        for text in ("2000", "2000-02", "2000-W02", "2000W02"):
+            with pytest.raises(ParseException, match=r"at \.v.* names no day"):
+                dataconf.dict({"v": text}, dict[str, ftype])
+        for text in ("20000110", "2000-W02-1", "2000W021", "2000-010", "2000010"):
+            got = dataconf.dict({"v": text}, dict[str, ftype])["v"]
+            assert (got.month, got.day) == (1, 10)
+
+    def test_hocon_duration_out_of_range(self) -> None:
+        with pytest.raises(ParseException, match=r"at \.v"):
+            loads("v = 99999999999999 days", dict[str, timedelta])
+        for conf in ("v = 99999999999999999999 ms", f"v = 9{'9' * 400} days"):
+            with pytest.raises(ParseException, match="too large"):
+                loads(conf, dict[str, timedelta])
+
+    @pytest.mark.parametrize("ftype", [timedelta, relativedelta])
+    def test_duration_without_unit(self, ftype: Any) -> None:
+        with pytest.raises(TypeConfigException):
+            loads("v = 3", dict[str, ftype])
+
+    def test_bytes_are_utf8(self) -> None:
+        assert dataconf.dict({"v": "é"}, dict[str, bytes]) == {"v": b"\xc3\xa9"}
+
+    def test_text_that_is_no_number(self) -> None:
+        for ftype in (int, float):
+            with pytest.raises(TypeConfigException):
+                dataconf.dict({"v": "text"}, dict[str, ftype], strict=False)
+
+    def test_numbered_object(self) -> None:
+        for numbered in ({"0": 1, "2": 1}, {"1": 1}):
+            with pytest.raises(TypeConfigException):
+                dataconf.dict({"v": numbered}, dict[str, list[int]])
+
+        shuffled = {str(i): i for i in (10, 2, 0, 1, 9, 3, 8, 4, 7, 5, 6)}
+        assert dataconf.dict({"v": shuffled}, dict[str, list[int]]) == {
+            "v": list(range(11))
+        }
+
+        in_tuple = {"v": ({"0": 1},)}
+        assert dataconf.dict(in_tuple, dict[str, list[list[int]]]) == {"v": [[1]]}
+
+    def test_mapping_refuses_other_values(self) -> None:
+        for value in ([1], "text"):
+            with pytest.raises(TypeConfigException):
+                dataconf.dict({"v": value}, dict[str, dict[str, int]])
+        with pytest.raises(MalformedConfigException):
+            dataconf.dict({"v": None}, dict[str, Mapping[str, int]])
+
+    @pytest.mark.parametrize(
+        "ftype,text,key",
+        [
+            (int, "01", 1),
+            (float, "1.5", 1.5),
+            (bool, "yes", True),
+            (Path, "a.txt", Path("a.txt")),
+            (date, "2000-01-01", date(2000, 1, 1)),
+            (Level, "HIGH", Level.HIGH),
+            (Level, "2", Level.HIGH),
+            (Literal[1, 2], "1", 1),
+            (int | str, "x", "x"),
+            (str, "1", "1"),
+            (Any, "1", "1"),
+        ],
+    )
+    def test_mapping_keys_have_their_type(
+        self, ftype: Any, text: str, key: Any
+    ) -> None:
+        for strict in (True, False):
+            got = dataconf.dict({text: 1}, dict[ftype, int], strict=strict)
+            assert got == {key: 1}
+            assert type(next(iter(got))) is type(key)
+
+    def test_mapping_key_that_does_not_fit(self) -> None:
+        for ftype in (int, Level, date):
+            with pytest.raises(
+                (TypeConfigException, ParseException), match=r"key 'x' of \.m"
+            ):
+                dataconf.dict({"m": {"x": 1}}, dict[str, dict[ftype, int]])
+        with pytest.raises(ParseException, match=r"'01' .* at \.m$"):
+            dataconf.dict({"m": {"1": 1, "01": 2}}, dict[str, dict[int, int]])
+
+    def test_mapping_keys_given_through_dict(self) -> None:
+        value = {Level.HIGH: 1, Level.LOW: 2}
+        assert dataconf.dict(value, dict[Level, int]) == value
+        assert dataconf.dict({1: 2}, dict[int, int]) == {1: 2}
+
+    def test_listed_value_from_text(self) -> None:
+        listed = Literal[1, 3, True, "on"]
+        for text, expected in {"3": 3, "1": 1, "true": True, "on": "on"}.items():
+            got = dataconf.dict({"v": text}, dict[str, listed], strict=False)["v"]
+            assert got == expected
+            assert type(got) is type(expected)
+        for text in ("4", "x", "false"):
+            with pytest.raises(TypeConfigException):
+                dataconf.dict({"v": text}, dict[str, listed], strict=False)
+        with pytest.raises(TypeConfigException):
+            dataconf.dict({"v": "3"}, dict[str, listed])
+        assert dataconf.dict({"v": "3"}, dict[str, Literal[3, "3"]], strict=False) == {
+            "v": "3"
+        }
+
+    def test_enum_name_in_any_letter_case(self) -> None:
+        class Mixed(Enum):
+            RED = 1
+            Green = 2
+            GREEN = 3
+            BLUE = "green"
+            ALIAS = RED
+            WHITE = "red"
+
+        for text, expected in {
+            "red": Mixed.WHITE,
+            "Red": Mixed.RED,
+            "Green": Mixed.Green,
+            "GREEN": Mixed.GREEN,
+            "green": Mixed.BLUE,
+            "blue": Mixed.BLUE,
+            "Alias": Mixed.RED,
+        }.items():
+            for strict in (True, False):
+                got = dataconf.dict({"v": text}, dict[str, Mixed], strict=strict)
+                assert got == {"v": expected}
+        with pytest.raises(TypeConfigException, match=r"\.v.*Green, GREEN"):
+            dataconf.dict({"v": "gREEN"}, dict[str, Mixed])
+        assert dataconf.dict({"high": 1}, dict[Level, int]) == {Level.HIGH: 1}
+
+    def test_enum_number_from_text(self) -> None:
+        class Mixed(Enum):
+            ONE = 1
+            TEXT = "2"
+            TWO = 2
+            HALF = 0.5
+            NO = False
+
+        for text, expected in {
+            "1": Mixed.ONE,
+            "2": Mixed.TEXT,
+            "0.5": Mixed.HALF,
+            "no": Mixed.NO,
+        }.items():
+            got = dataconf.dict({"v": text}, dict[str, Mixed], strict=False)
+            assert got == {"v": expected}
+        for text in ("3", "yes"):
+            with pytest.raises(TypeConfigException):
+                dataconf.dict({"v": text}, dict[str, Mixed], strict=False)
+        with pytest.raises(TypeConfigException):
+            dataconf.dict({"v": "1"}, dict[str, Mixed])
+
+    def test_any_tuple_and_null(self) -> None:
+        assert dataconf.dict({"v": (1, {"a": None})}, dict[str, Any]) == {
+            "v": [1, {"a": None}]
+        }
+        assert loads("v = [1, [2, null]] # no JSON", Any) == {"v": [1, [2, None]]}
+
+    def test_unsupported_annotation(self) -> None:
+        with pytest.raises(TypeConfigException):
+            dataconf.dict({"v": [1]}, dict[str, set[int]])
+
+
+class TestAlternatives:
+    @pytest.mark.parametrize(
+        "ftype",
+        [
+            bool | NewType("S", str),
+            NewType("B", bool) | str,
+            Union[NewType("N", bool | int), str],  # noqa: UP007
+        ],
+    )
+    def test_wrapped_bool_and_str_keep_text(self, ftype: Any) -> None:
+        assert dataconf.dict({"v": "true"}, dict[str, ftype]) == {"v": "true"}
+        assert dataconf.dict({"v": True}, dict[str, ftype]) == {"v": True}
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695")
+    def test_aliased_bool_and_str_keep_text(self) -> None:
+        from typing import TypeAliasType
+
+        for ftype in (TypeAliasType("B", bool) | str, bool | TypeAliasType("S", str)):
+            assert dataconf.dict({"v": "true"}, dict[str, ftype]) == {"v": "true"}
+
+    def test_first_member_that_accepts(self) -> None:
+        for ftype, expected in ((int | str, 1), (str | int, "1")):
+            assert dataconf.dict({"v": "1"}, dict[str, ftype], strict=False) == {
+                "v": expected
+            }
+        text = "2000-01-01"
+        assert dataconf.dict({"v": text}, dict[str, datetime | str]) == {
+            "v": datetime(2000, 1, 1)
+        }
+        assert dataconf.dict({"v": text}, dict[str, str | datetime]) == {"v": text}
+
+    @pytest.mark.parametrize("ignore_unexpected", [False, True])
+    @pytest.mark.parametrize(
+        "ftype,value,reasons",
+        [
+            (
+                list[Leaf] | None,
+                [{"a": 1}, {"a": "b"}],
+                [f"expected type {int} at .v[].a, got {str}"],
+            ),
+            (Leaf | None, {"a": "b"}, [f"expected type {int} at .v.a, got {str}"]),
+            (
+                datetime | None,
+                "nope",
+                [f"expected type {datetime} at .v, cannot parse"],
+            ),
+            (
+                int | Leaf | dict[str, int],
+                {"a": "b"},
+                [
+                    f"expected type {int} at .v.a, got {str}",
+                    f"expected type {int} at .v.a, got {str}",
+                ],
+            ),
+        ],
+    )
+    def test_union_gives_the_reasons(
+        self, ftype: Any, value: Any, reasons: list[str], ignore_unexpected: bool
+    ) -> None:
+        with pytest.raises(TypeConfigException) as e:
+            dataconf.dict(
+                {"v": value}, dict[str, ftype], ignore_unexpected=ignore_unexpected
+            )
+
+        head, *given = str(e.value).split("\n- ")
+        assert head.startswith("expected one of ")
+        assert head.endswith(" at .v, failed members:")
+        assert len(given) == len(reasons)
+        for line, reason in zip(given, reasons):
+            assert line.startswith(reason)
+
+    def test_union_names_an_unexpected_key(self) -> None:
+        with pytest.raises(TypeConfigException, match=r'- unexpected key\(s\) "b"'):
+            dataconf.dict({"v": {"b": 1}}, dict[str, Leaf | None])
+
+    @pytest.mark.parametrize("value", [1.5, None])
+    def test_union_of_wrong_types_has_no_reason(self, value: Any) -> None:
+        with pytest.raises(TypeConfigException, match=rf"at \.v, got {type(value)}$"):
+            dataconf.dict({"v": value}, dict[str, list[int] | Leaf | int])
+
+    def test_untyped_collection_ends_a_choice(self) -> None:
+        with pytest.raises(MissingTypeException):
+            dataconf.dict({"v": [1]}, dict[str, list | list[int]])
+        assert dataconf.dict({"v": [1]}, dict[str, list[int] | list]) == {"v": [1]}
+
+        class P:
+            pass
+
+        @dataclass
+        class Bare(P):
+            xs: list
+
+        @dataclass
+        class Typed(P):
+            xs: list[int]
+
+        with pytest.raises(MissingTypeException):
+            dataconf.dict({"xs": [1]}, P)
+
+    def test_null_without_none(self) -> None:
+        with pytest.raises(TypeConfigException):
+            dataconf.dict({"v": None}, dict[str, int | str])
+
+    def test_ambiguity_ends_a_union(self) -> None:
+        with pytest.raises(AmbiguousSubclassException):
+            dataconf.dict({"v": {"x": 1}}, dict[str, Base | dict[str, int]])
+
+    def test_ambiguity_ends_an_interface(self) -> None:
+        class P:
+            pass
+
+        @dataclass
+        class One(P):
+            v: Base
+
+        @dataclass
+        class Two(P):
+            v: dict[str, int]
+
+        for ftype in (P, One | Two):
+            with pytest.raises(AmbiguousSubclassException, match=r"at \.p\.v"):
+                dataconf.dict({"p": {"v": {"x": 1}}}, dict[str, ftype])
+        conf = {"_type": "Two", "v": {"x": 1}}
+        assert dataconf.dict(conf, P) == Two({"x": 1})
+
+    def test_error_of_the_class_ends_the_load(self) -> None:
+        class P:
+            pass
+
+        @dataclass
+        class Positive(P):
+            a: int
+
+            def __post_init__(self) -> None:
+                if self.a < 0:
+                    raise ValueError("a must be positive")
+
+        @dataclass
+        class Other(P):
+            a: int
+            b: int = 1
+
+        for ftype in (Positive, Positive | None, Positive | Other, P):
+            with pytest.raises(ValueError, match="^a must be positive$"):
+                dataconf.dict({"k": {"a": -1}}, dict[str, ftype])
+        assert dataconf.dict({"k": {"a": 1}}, dict[str, Positive | None]) == {
+            "k": Positive(1)
+        }
+
+    def test_type_chooses_in_a_union(self) -> None:
+        for name in ("Second", "test_parse.Second"):
+            conf = {"v": {"_type": name, "x": 1}}
+            for ftype in (First | Second, Second, Second | None, Leaf | Base):
+                assert dataconf.dict(conf, dict[str, ftype]) == {"v": Second(1)}
+
+    @pytest.mark.parametrize("ignore_unexpected", [False, True])
+    def test_type_that_names_another_class(self, ignore_unexpected: bool) -> None:
+        conf = {"_type": "Zzz", "x": 1}
+        for ftype in (First, First | Second, First | None):
+            with pytest.raises(TypeConfigException, match="_type.*'Zzz'"):
+                dataconf.dict(
+                    {"v": conf}, dict[str, ftype], ignore_unexpected=ignore_unexpected
+                )
+        for empty in ("", None):
+            assert dataconf.dict({"_type": empty, "x": 1}, First) == First(1)
+
+    def test_field_named_type_is_data(self) -> None:
+        Row = make_dataclass("Row", [("_type", str | None, None)])
+        for value in ("Zzz", "", None):
+            assert dataconf.dict({"_type": value}, Row) == Row(value)
+
+    @pytest.mark.parametrize(
+        "name",
+        ["First", "test_parse.First", "tests.test_parse.First"],
+    )
+    def test_type_names_a_subclass(self, name: str) -> None:
+        assert dataconf.dict({"_type": name, "x": 1}, Base) == First(x=1)
+
+    @pytest.mark.parametrize("name", ["irst", "parse.First", "Zzz", 3])
+    def test_type_names_no_subclass(self, name: Any) -> None:
+        with pytest.raises(TypeConfigException, match=f"named {name!r}"):
+            dataconf.dict({"_type": name, "x": 1}, Base)
+
+    @pytest.mark.parametrize("name", ["", None])
+    def test_empty_type_selects_nothing(self, name: Any) -> None:
+        assert dataconf.dict({"_type": name, "area_code": 1}, Coded) == Area(1)
+
+    def test_type_is_compared_whole(self) -> None:
+        class P:
+            pass
+
+        @dataclass
+        class Impl(P):
+            x: int
+
+        @dataclass
+        class OtherImpl(P):
+            x: int
+
+        assert dataconf.dict({"_type": "Impl", "x": 1}, P) == Impl(x=1)
+
+    def test_parse_failure_rules_out_one_subclass(self) -> None:
+        class P:
+            pass
+
+        @dataclass
+        class DA(P):
+            when: datetime
+
+        @dataclass
+        class DB(P):
+            when: str
+
+        assert dataconf.dict({"when": "soon"}, P) == DB(when="soon")
+        with pytest.raises(TypeConfigException, match="cannot parse"):
+            dataconf.dict({"_type": "DA", "when": "soon"}, P)
+
+    def test_ignore_unexpected_keeps_the_deciding_key(self) -> None:
+        class P:
+            pass
+
+        @dataclass
+        class A(P):
+            file_path: str
+            sep: str = ","
+
+        @dataclass
+        class B(P):
+            file_path: str
+            engine: str
+
+        conf = {"file_path": "a", "engine": "auto"}
+        assert dataconf.dict(conf, P, ignore_unexpected=True) == B("a", "auto")
+        assert dataconf.dict(
+            {"file_path": "a", "extra": 1}, P, ignore_unexpected=True
+        ) == A("a")
+        with pytest.raises(AmbiguousSubclassException):
+            dataconf.dict({**conf, "extra": 1}, P, ignore_unexpected=True)
+        with pytest.raises(AmbiguousSubclassException):
+            dataconf.dict({"x": 1}, Base, ignore_unexpected=True)
+
+    def test_slots_subclass_is_one_subclass(self) -> None:
+        class P:
+            pass
+
+        @dataclass(slots=True)
+        class S(P):
+            x: int
+
+        assert dataconf.dict({"x": 1}, P) == S(x=1)
+        assert dataconf.dict({"_type": "S", "x": 1}, P) == S(x=1)
+
+    def test_subclass_of_a_subclass(self) -> None:
+        class P:
+            pass
+
+        class Plain(P):
+            pass
+
+        @dataclass
+        class Mid(P):
+            x: int
+
+        @dataclass
+        class Under(Plain):
+            x: int
+            y: int
+
+        @dataclass
+        class Deep(Mid):
+            z: int = 0
+
+            def __post_init__(self) -> None:
+                if self.x < 0:
+                    raise ValueError("x must be positive")
+
+        assert dataconf.dict({"x": 1, "y": 2}, P) == Under(1, 2)
+        assert dataconf.dict({"x": 1, "z": 2}, P) == Deep(1, 2)
+        # The nearest subclass that fits counts.
+        assert dataconf.dict({"x": -1}, P) == Mid(-1)
+        assert dataconf.dict({"_type": "Deep", "x": 1}, P) == Deep(1)
+        with pytest.raises(TypeConfigException, match="(?s)Mid.*Deep.*Under"):
+            dataconf.dict({"w": 1}, P)
+        for value in (Mid(1), Under(1, 2), Deep(1)):
+            A = make_dataclass("A", [("v", P)])
+            assert loads(dataconf.dumps(A(value), out="json"), A) == A(value)
+
+    def test_subclass_with_two_parents_is_one_subclass(self) -> None:
+        class P:
+            pass
+
+        class Left(P):
+            pass
+
+        class Right(P):
+            pass
+
+        @dataclass
+        class Both(Left, Right):
+            x: int
+
+        assert dataconf.dict({"x": 1}, P) == Both(1)
+
+    def test_abstract_dataclass_is_never_built(self) -> None:
+        class P:
+            pass
+
+        @dataclass
+        class Abstract(P, ABC):
+            x: int
+
+            @abstractmethod
+            def run(self) -> None: ...
+
+        @dataclass
+        class Concrete(Abstract):
+            def run(self) -> None: ...
+
+        conf = {"v": {"x": 1}}
+        assert dataconf.dict(conf, dict[str, Abstract | First]) == {"v": First(1)}
+        assert dataconf.dict(conf, dict[str, P]) == {"v": Concrete(1)}
+        given = {"v": Concrete(1)}
+        assert dataconf.dict(given, dict[str, Abstract | First]) == given
+        for ftype in (Abstract, Abstract | None):
+            with pytest.raises(TypeConfigException, match=r"abstract.* at \.v"):
+                dataconf.dict(conf, dict[str, ftype])
+
+    def test_absent_section_of_an_abstract_dataclass(self) -> None:
+        @dataclass
+        class Abstract(ABC):
+            x: int = 1
+
+            @abstractmethod
+            def run(self) -> None: ...
+
+        @dataclass
+        class App:
+            db: Abstract
+
+        @dataclass
+        class Other:
+            y: int = 2
+
+        with pytest.raises(TypeConfigException, match=r"abstract.* at \.db"):
+            dataconf.dict({}, App)
+        assert dataconf.dict({"u": {}}, dict[str, App | Other]) == {"u": Other()}
+
+
+class TestErrors:
+    @pytest.mark.parametrize(
+        "ftype,value,place",
+        [
+            (tuple[int, int], [1], r"at \.v"),
+            (tuple[()], [1], r"at \.v"),
+            (tuple[int, int], None, r"tuple at \.v"),
+            (timedelta, "P1Y", r"at \.v"),
+            (timedelta, relativedelta(months=1), r"at \.v"),
+            (tuple[int, str, ...], [1], r"at \.v"),
+            (list[dict[str, int]], [{"n": "x"}], r"at \.v\[\]\.n"),
+        ],
+    )
+    def test_message_has_the_path(self, ftype: Any, value: Any, place: str) -> None:
+        with pytest.raises(Exception, match=place):
+            dataconf.dict({"v": value}, dict[str, ftype])
+
+    def test_message_names_no_internal_class(self) -> None:
+        for ftype in (int, int | str, Level, list[int]):
+            with pytest.raises(TypeConfigException, match="got <class 'dict'>$"):
+                dataconf.multi.string("a = 1").string("b = 1").on(ftype)
+
+    def test_bytes_key_that_is_not_utf8(self) -> None:
+        with pytest.raises(ParseException, match=r"not UTF-8 text at \.d$"):
+            dataconf.dict({"d": {b"\xff": 1}}, Any)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "n: 2020-13-45",
+            "n: !!int foo",
+            "n: !!bool foo",
+            "n: !!timestamp foo",
+            "n: !!int ''",
+        ],
+    )
+    def test_yaml_scalar_errors(self, text: str) -> None:
+        with pytest.raises(ParseException):
+            loads(text, Any, loader=dataconf.YAML)
+
+    @pytest.mark.parametrize("text", ["a = [1]\na.b = 2", "a = [1]\na +="])
+    def test_hocon_values_that_do_not_combine(self, text: str) -> None:
+        with pytest.raises(ParseException):
+            loads(text, Any)
+
+    def test_hocon_syntax_error_has_a_position(self) -> None:
+        with pytest.raises(ParseException, match="line 2 character"):
+            loads("a = 1\nb = {", Any)
+
+    @pytest.mark.parametrize("suffix", ["hocon", "json", "yaml", "toml", "properties"])
+    def test_bytes_that_are_not_utf8(
+        self, suffix: str, tmp_path: Path, httpserver: HTTPServer
+    ) -> None:
+        content = b'a = "\xe9"'
+        path = tmp_path / f"conf.{suffix}"
+        path.write_bytes(content)
+        httpserver.expect_request(f"/conf.{suffix}").respond_with_data(content)
+        with pytest.raises(ParseException):
+            file(str(path), Any)
+        with pytest.raises(ParseException):
+            url(httpserver.url_for(f"/conf.{suffix}"), Any)

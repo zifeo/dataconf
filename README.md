@@ -15,7 +15,7 @@ Requires at least Python 3.11.
 pip install dataconf
 uv add dataconf
 
-# remote master
+# remote main
 pip install --upgrade git+https://github.com/zifeo/dataconf.git
 uv add git+https://github.com/zifeo/dataconf.git
 
@@ -145,7 +145,7 @@ print(
     .env('DC')
     .on(Example)
 )
-# Example(hello='bonjour',world='monde')
+# Example(hello='bonjour', world='monde', foo=['bar'])
 ```
 
 ## API
@@ -154,22 +154,23 @@ print(
 import dataconf
 
 conf = dataconf.string('{ name: Test }', Config)
-conf = dataconf.string('name:\n\tvalue: Test', Config, loader=dataconf.YAML)  # dataconf.HOCON by default
+conf = dataconf.string('name:\n  value: Test', Config, loader=dataconf.YAML)  # dataconf.HOCON by default
 conf = dataconf.string('name = "Test"', Config, loader=dataconf.TOML)
 conf = dataconf.env('PREFIX_', Config)
-conf = dataconf.dict({'name': 'Test'}, Config)
-conf = dataconf.url('https://raw.githubusercontent.com/zifeo/dataconf/master/confs/test.hocon', Config)  # hocon, json, yaml, toml, properties
-conf = dataconf.file('confs/test.hocon', Config)  # hocon, json, yaml, toml, properties
+conf = dataconf.dict({'name': 'Test'}, Config)  # a dot in a key is part of the name: nest with {'a': {'b': 1}}
+conf = dataconf.url('https://raw.githubusercontent.com/zifeo/dataconf/main/confs/simple.hocon', Config)  # hocon, json, yaml, toml, properties
+conf = dataconf.file('confs/test.hocon', Config)  # hocon, json, yaml, toml, properties, from a text path or a pathlib.Path
 conf = dataconf.cli(sys.argv, Config)
 
-# Aggregation
+# Aggregation: on the same key, a later source wins over an earlier one.
+# For a field of a dataclass, `max-size` and `max_size` are the same key.
 conf = dataconf.multi.string(...).env(...).url(...).file(...).dict(...).cli(...).on(Config)
 
-# Same api as Python json/yaml packages (e.g. `load`, `loads`, `dump`, `dumps`)
+# Same names as the Python json/yaml packages (`load`, `loads`, `dump`, `dumps`), with a path in place of an open file
 conf = dataconf.load('confs/test.hocon', Config)  # hocon, json, yaml, toml, properties
-conf = dataconf.load('confs/test.yaml', Config, loader=dataconf.YAML)  # dataconf.HOCON by default
+conf = dataconf.load('confs/test.yaml', Config, loader=dataconf.YAML)  # detected from the suffix by default
 conf = dataconf.load('confs/test.toml', Config, loader=dataconf.TOML)
-dataconf.dump('confs/test.hocon', conf, out='hocon')
+dataconf.dump('confs/test.hocon', conf, out='hocon')  # or out=dataconf.HOCON, as for loader
 dataconf.dump('confs/test.json', conf, out='json')
 dataconf.dump('confs/test.yaml', conf, out='yaml')
 dataconf.dump('confs/test.toml', conf, out='toml')
@@ -177,7 +178,37 @@ dataconf.dump('confs/test.properties', conf, out='properties')
 ```
 
 For full HOCON capabilities see
-[here](https://github.com/chimpler/pyhocon/#example-of-hocon-file).
+[here](https://github.com/chimpler/pyhocon/#example-of-hocon-file). Properties
+text is read and written by the rules of HOCON: text may stand between quotes,
+and `foo.0` is the first item of the list `foo`. In both formats `a.b` is two
+levels and `"a.b"` is one key, written in an object, `labels { "a.b" = 1 }`.
+
+A `date` or a `datetime` needs its day: `2000-01` is refused. JSON output writes
+an infinite number as `Infinity`, which dataconf reads back and standard JSON
+does not know.
+
+### Choosing a class
+
+A field typed with a plain class takes any of its dataclass subclasses, the
+nearest one that fits first, and a field typed `Csv | Parquet` takes either one.
+When the keys do not tell them apart, `_type` names the class, alone or with its
+module:
+
+```
+source {
+    _type = Parquet # or app.sources.Parquet
+    path = data
+}
+```
+
+A `_type` that names another class than the field accepts is refused. A dump
+writes the key for such fields, so that its output loads back as the same class.
+The instance given to `dump` itself is written without it.
+
+An exception raised by a dataclass, such as a `ValueError` in `__post_init__`,
+always ends the load and reaches the caller as it is, unless it is one of
+`dataconf.exceptions`, which counts as a refusal. A section left out of the
+config is built from its defaults, at any depth, when nothing in it is required.
 
 ## Parse env vars
 
@@ -227,20 +258,46 @@ is equivalent to
 }
 ```
 
-Note that when using `.env` source, the strict mode is disabled and value might
-be casted.
+Note that when using `.env` or `.cli` source, the strict mode is disabled and
+value might be casted. This holds for the whole chain that contains the source,
+unless `strict=True` is given to that step or to a later one. After a step given
+`strict=True`, `.env` and `.cli` ask for an explicit `strict`, since their default
+would undo it.
+
+Two variables that name the same key or list item, such as `PREFIX_A` and
+`PREFIX_a`, are refused. A variable inside a
+nested config, such as `PREFIX_NESTED__NAME`, wins over the text of
+`PREFIX_NESTED_`.
+
+### Without a prefix
+
+An empty prefix is refused. To read every variable of the process, say so with
+the literal prefix `UNSAFE_UNPREFIXED`:
+
+```python
+conf = dataconf.env('UNSAFE_UNPREFIXED', Config, ignore_unexpected=True)
+```
+
+It is unsafe because the variables of the shell and of other programs are read
+too: a field called `user`, `path` or `home` is filled by the shell, without your
+program asking for it. Variables whose name does not follow the grammar above,
+such as `_`, are left out, and of `HTTP_PROXY` and `http_proxy` the one in
+capitals is read.
 
 ## Parse CLI arguments
 
 Same as env vars parse (dashes are converted to underscore, e.g. `TEST_A` →
-`--test-a`).
+`--test-a`). When arguments give the same key twice, the later one wins, and a
+whole list, `--ls- "[1]"`, replaces the items given before it.
 
 ## CLI usage
 
 Can be used for validation or converting between supported file formats (`-o`).
+The module of `-m` is also looked up in the current directory, and the text is
+printed in the encoding of the terminal.
 
 ```shell
-dataconf -c confs/test.hocon -m tests.configs -d TestConf -o hocon
+dataconf -c config.hocon -m app.config -d Config -o yaml
 # dataconf.exceptions.TypeConfigException: expected type <class 'datetime.timedelta'> at .duration, got <class 'int'>
 ```
 

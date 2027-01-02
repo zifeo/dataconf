@@ -2,6 +2,7 @@ name: Tests
 
 on:
   push:
+    # § bnhevz9n8.a@7bd25
     branches:
       - main
   pull_request:
@@ -27,6 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # § one bnhevz9n8.a@8x6t9
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
