@@ -1,5 +1,60 @@
 # Changelog
 
+## [5.0.0](https://github.com/zifeo/dataconf/compare/v4.0.1...v5.0.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* refuse a YAML mapping that gives one key twice
+* refuse a config value for a field declared `object`, where `Any` is meant
+* refuse an empty `env` prefix, and read every variable with the prefix `UNSAFE_UNPREFIXED`
+* keep a dot in a key as part of the name, except in HOCON and properties text
+* refuse unknown options and unknown loader names
+* ask for an explicit `strict` on `.env` and `.cli` after a step given `strict=True`
+* refuse one setting given under two names by one source, such as `max-size` beside `max_size`
+* raise `ParseException` for broken HOCON, as for the other formats
+* refuse a date with a missing day or an extra hour, and a time with a day
+* give the keys of a mapping their declared type
+* refuse a `_type` that names another class than the field accepts
+* let an error raised in `__post_init__` end the load, also in a union
+* keep the class of a default instance, and read an instance in a `list[Any]` default as a mapping
+* write `_type` in a dump where the field leaves a choice of class
+* write a null that stands over another default in a dump, and refuse it in TOML and properties
+
+### Features
+
+* accept a `Path` in `load` and `file`, and find modules in the current directory from the command ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* ask for an explicit `strict` on `.env` and `.cli` after a step given `strict=True` ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* build absent sections from their defaults at any depth ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* give the keys of a mapping their declared type ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* keep a dot in a key as part of the name, except in HOCON and properties text ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* keep the class of a default instance, and read an instance in a `list[Any]` default as a mapping ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* let an error raised in `__post_init__` end the load, also in a union ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* match enum names in any letter case, and fill `Literal` and enum numbers from the environment ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* raise `ParseException` for broken HOCON, as for the other formats ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* refuse a `_type` that names another class than the field accepts ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* refuse a date with a missing day or an extra hour, and a time with a day ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* refuse an empty `env` prefix, and read every variable with the prefix `UNSAFE_UNPREFIXED` ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* refuse one setting given under two names by one source, such as `max-size` beside `max_size` ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* refuse unknown options and unknown loader names ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* write `_type` in a dump where the field leaves a choice of class ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* write a null that stands over another default in a dump, and refuse it in TOML and properties ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+
+
+### Bug Fixes
+
+* accept a `Decimal`, a logger and other objects from a default or a dict ([cf1aa73](https://github.com/zifeo/dataconf/commit/cf1aa73358096b36e895d9b5309fc207354269a6))
+* accept a UTF-8 byte order mark in every format ([cf1aa73](https://github.com/zifeo/dataconf/commit/cf1aa73358096b36e895d9b5309fc207354269a6))
+* fill numbers from arguments, and let the later argument win ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* keep the text of a broken variable out of the error message ([cf1aa73](https://github.com/zifeo/dataconf/commit/cf1aa73358096b36e895d9b5309fc207354269a6))
+* leave a chain unchanged when another chain extends it ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* leave the existing file as it was when a dump fails ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* let the environment override a dashed key, such as `max-size` ([0ab9e8d](https://github.com/zifeo/dataconf/commit/0ab9e8df90c562d4492f575fb910f3cdeef44cec))
+* load HOCON safely in several threads ([cf1aa73](https://github.com/zifeo/dataconf/commit/cf1aa73358096b36e895d9b5309fc207354269a6))
+* read classes that contain each other once, instead of once per candidate at every level ([cf1aa73](https://github.com/zifeo/dataconf/commit/cf1aa73358096b36e895d9b5309fc207354269a6))
+* refuse a config value for a field declared `object`, where `Any` is meant ([cf1aa73](https://github.com/zifeo/dataconf/commit/cf1aa73358096b36e895d9b5309fc207354269a6))
+* refuse a YAML mapping that gives one key twice ([cf1aa73](https://github.com/zifeo/dataconf/commit/cf1aa73358096b36e895d9b5309fc207354269a6))
+
 ## [4.0.1](https://github.com/zifeo/dataconf/compare/dataconf-v4.0.0...dataconf-v4.0.1) (2027-01-01)
 
 
