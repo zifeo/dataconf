@@ -103,6 +103,22 @@ class AmbigImplTwo(AmbigImplBase):
     bar: str
 
 
+@dataclass
+class Twice:
+    a: int
+    left: "Twice | None" = field(default_factory=dict)
+    right: "Twice | None" = field(default_factory=dict)
+
+
+@dataclass
+class Endless:
+    a: int = 0
+    left: "Endless | None" = field(
+        default_factory=lambda: {"a": "x", "left": {}, "right": {}}
+    )
+    right: "Endless | None" = None
+
+
 class TestParser:
     def test_simple(self) -> None:
         @dataclass
@@ -1216,7 +1232,7 @@ class TestDataclasses:
             (Leaf, Leaf("8080"), ".v.a"),
             (Leaf | None, Leaf("8080"), ".v.a"),
             (Base, First("8080"), ".v.x"),
-            (list[Leaf], [Leaf("8080")], ".v[].a"),
+            (list[Leaf], [Leaf("8080")], ".v[0].a"),
             (dict[str, Base], {"k": First("8080")}, ".v.k.x"),
             (Shape, Shape(8080), ".v.a"),
             (Holder, Holder(Leaf("8080")), ".v.held.a"),
@@ -1903,7 +1919,7 @@ class TestAlternatives:
             (
                 list[Leaf] | None,
                 [{"a": 1}, {"a": "b"}],
-                [f"expected type {int} at .v[].a, got {str}"],
+                [f"expected type {int} at .v[1].a, got {str}"],
             ),
             (Leaf | None, {"a": "b"}, [f"expected type {int} at .v.a, got {str}"]),
             (
@@ -2345,7 +2361,7 @@ class TestErrors:
             (timedelta, "P1Y", r"at \.v"),
             (timedelta, relativedelta(months=1), r"at \.v"),
             (tuple[int, str, ...], [1], r"at \.v"),
-            (list[dict[str, int]], [{"n": "x"}], r"at \.v\[\]\.n"),
+            (list[dict[str, int]], [{"n": "x"}], r"at \.v\[0\]\.n"),
         ],
     )
     def test_message_has_the_path(self, ftype: Any, value: Any, place: str) -> None:
@@ -2396,3 +2412,217 @@ class TestErrors:
             file(str(path), Any)
         with pytest.raises(ParseException):
             url(httpserver.url_for(f"/conf.{suffix}"), Any)
+
+    def test_several_mistakes_are_given_at_once(self) -> None:
+        @dataclass
+        class Db:
+            host: str
+            port: int
+
+        @dataclass
+        class App:
+            name: str
+            db: Db
+            servers: tuple[Db, ...]
+            limits: dict[int, int]
+
+        db = {"host": "a", "port": 1}
+        good = {"name": "a", "db": db, "servers": [db], "limits": {"1": 1}}
+        assert dataconf.dict(good, App).limits == {1: 1}
+        conf = {
+            "db": {"host": 1, "prot": 1},
+            "servers": [db, {"host": "b", "port": "x"}, {"host": [], "port": 1}],
+            "limits": {"x": "y", "1": 1},
+            "extra": 1,
+        }
+        with pytest.raises(MalformedConfigException) as e:
+            dataconf.dict(conf, App)
+        assert str(e.value) == (
+            "several mistakes:\n"
+            f'- expected type {App} at root, no field "name" found\n'
+            f'- unexpected key(s) "extra" detected for type {App} at root\n'
+            f'- expected type {Db} at .db, no field "port" found\n'
+            f'- unexpected key(s) "prot" detected for type {Db} at .db\n'
+            "- expected type <class 'str'> at .db.host, got <class 'int'>\n"
+            "- expected type <class 'int'> at .servers[1].port, got <class 'str'>\n"
+            "- expected type <class 'str'> at .servers[2].host, got <class 'list'>\n"
+            "- expected type <class 'int'> at key 'x' of .limits, got <class 'str'>\n"
+            "- expected type <class 'int'> at .limits.x, got <class 'str'>"
+        )
+
+    def test_first_mistake_gives_the_kind(self) -> None:
+        mistakes = [
+            (int, "x", TypeConfigException),
+            (date, "x", ParseException),
+            (list[int], None, MalformedConfigException),
+            (First, {"x": 1, "y": 1}, UnexpectedKeysException),
+            (list, [1], MissingTypeException),
+        ]
+        for ftype, value, kind in mistakes:
+            for other, wrong, _ in mistakes:
+                conf = {"k": {"a": [value], "b": [wrong]}}
+                clazz = make_dataclass("C", [("a", list[ftype]), ("b", list[other])])
+                with pytest.raises(kind, match="^several mistakes:") as e:
+                    dataconf.dict(conf, dict[str, clazz])
+                assert type(e.value) is kind
+                assert ".k.a[0]" in str(e.value)
+                assert ".k.b[0]" in str(e.value)
+
+    def test_load_stops_after_many_mistakes(self) -> None:
+        last = "more may follow, the load stops after 100 mistakes"
+        for ftype in (list[int], list[int] | None):
+            for wrong, more in ((99, False), (100, True), (1000, True)):
+                with pytest.raises(TypeConfigException) as e:
+                    dataconf.dict({"a": [1, *["x"] * wrong]}, dict[str, ftype])
+                text = str(e.value)
+                assert " at .a[0]," not in text
+                assert " at .a[1]," in text
+                assert text.count(" at .a[") == min(wrong, 100)
+                assert text.endswith(f"- {last}") == more
+        # The limit holds for the parts of a value together.
+        conf = {name: ["x"] * 60 for name in "abc"}
+        with pytest.raises(TypeConfigException) as e:
+            dataconf.dict(conf, dict[str, list[int]])
+        assert str(e.value).count(" got ") == 100
+        assert str(e.value).count(last) == 1
+        # Nor does it start again in each optional section.
+        conf = [[["x"] * 9] * 9] * 9
+        clazz = list[list[list[int] | None] | None]
+        with pytest.raises(TypeConfigException) as e:
+            dataconf.dict({"a": conf}, dict[str, clazz])
+        assert str(e.value).count(" got ") == 100
+        assert str(e.value).endswith(last)
+        assert str(e.value).count(last) == 1
+
+    def test_several_mistakes_of_one_candidate(self) -> None:
+        class P:
+            pass
+
+        @dataclass
+        class Impl(P):
+            a: int
+            b: int
+
+        conf = {"v": {"a": "x", "b": "y"}}
+        for ftype in (Impl | None, P, Annotated[P, 1] | None):
+            with pytest.raises(TypeConfigException) as e:
+                dataconf.dict(conf, dict[str, ftype])
+            for name in "ab":
+                assert f"- expected type <class 'int'> at .v.{name}," in str(e.value)
+
+        @dataclass
+        class Other(P):
+            a: int
+            b: int
+
+        for ftype in (Impl | Other, P):
+            with pytest.raises(TypeConfigException) as e:
+                dataconf.dict(conf, dict[str, ftype])
+            assert str(e.value).count(" at .v.a,") == 2
+            assert " at .v.b," not in str(e.value)
+        with pytest.raises(TypeConfigException, match=r"(?s)\.v\.a,.*\.v\.b,"):
+            dataconf.dict({"v": conf["v"] | {"_type": "Other"}}, dict[str, P])
+
+    def test_mistakes_met_before_an_error_of_the_class(self) -> None:
+        @dataclass
+        class Positive:
+            a: int
+
+            def __post_init__(self) -> None:
+                if self.a < 0:
+                    raise ValueError("a must be positive")
+
+        def fail() -> int:
+            raise ValueError("no default")
+
+        wrong = {"a": "x"}
+        with pytest.raises(TypeConfigException, match=r"^expected type .* at \.k\.a,"):
+            dataconf.dict({"k": wrong, "l": {"a": -1}}, dict[str, Positive])
+        with pytest.raises(ValueError, match="^a must be positive$"):
+            dataconf.dict({"k": {"a": -1}, "l": wrong}, dict[str, Positive])
+        clazz = make_dataclass(
+            "C", [("a", int), ("b", int, field(default_factory=fail))]
+        )
+        with pytest.raises(MalformedConfigException, match='no field "a" found$'):
+            dataconf.dict({}, clazz)
+
+        @dataclass
+        class Stop:
+            a: int
+            p: Positive | None = None
+
+            def __post_init__(self) -> None:
+                raise SystemExit if self.a else KeyboardInterrupt
+
+        conf = {"k": {"a": "x", "p": {"a": -1}}, "l": {"a": 1}, "m": {"a": [1]}}
+        with pytest.raises(TypeConfigException, match=r"(?s) \.k\.a,.* \.m\.a,"):
+            dataconf.dict(conf, dict[str, Stop])
+        with pytest.raises(KeyboardInterrupt):
+            dataconf.dict(conf | {"l": {"a": 0}}, dict[str, Stop])
+
+    def test_default_is_left_at_its_first_mistake(self) -> None:
+        for conf, kind in (
+            ({}, MalformedConfigException),
+            ({"a": "x"}, TypeConfigException),
+            ({"a": 1}, TypeConfigException),
+        ):
+            with pytest.raises(kind) as e:
+                dataconf.dict(conf, Twice)
+            assert str(e.value).count(f"{Twice} at .left, ") == 1
+            assert " at .left.left" not in str(e.value)
+        with pytest.raises(TypeConfigException, match=r" at \.left\.a, ") as e:
+            dataconf.dict({}, Endless)
+        assert str(e.value).count("\n") == 1
+
+    def test_classes_that_a_metaclass_compares(self) -> None:
+        class Named(type):
+            def __eq__(cls, other: object) -> bool:
+                return getattr(other, "__name__", None) == cls.__name__
+
+            __hash__ = None
+
+        @dataclass
+        class Same(metaclass=Named):
+            a: int
+
+        fields = [("x", Same)]
+
+        @dataclass
+        class Same(metaclass=Named):
+            b: int
+
+        clazz = make_dataclass("C", [*fields, ("y", Same)])
+        loaded = dataconf.dict({"x": {"a": 1}, "y": {"b": 2}}, clazz)
+        assert (loaded.x.a, loaded.y.b) == (1, 2)
+
+    def test_mistakes_of_one_candidate_with_ignored_keys(self) -> None:
+        clazz = make_dataclass("C", [("a", list), ("b", dict[str, int])])
+        conf = {"v": {"a": [1], "b": {"p": "x"}, "c": 1}}
+        with pytest.raises(MissingTypeException, match=r"(?s) \.v\.a:.* \.v\.b\.p,"):
+            dataconf.dict(conf, dict[str, clazz | None], ignore_unexpected=True)
+
+    def test_annotations_are_read_once_in_a_load(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        reads = []
+        hints = dataconf.annotations.get_type_hints
+        monkeypatch.setattr(
+            dataconf.annotations,
+            "get_type_hints",
+            lambda c, **kwargs: reads.append(c) or hints(c, **kwargs),
+        )
+        conf = {"v": [{"x": 1}] * 50}
+        for _ in range(2):
+            reads.clear()
+            dataconf.dict(conf, dict[str, list[First]])
+            assert reads == [First]
+
+    def test_class_named_after_the_first_load(self, monkeypatch) -> None:
+        module = ModuleType("named_later")
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        code = "from dataclasses import dataclass\n@dataclass\nclass A:\n    b: 'B'"
+        exec(code, vars(module))  # noqa: S102
+        with pytest.raises(TypeConfigException, match="unresolved"):
+            dataconf.dict({"b": 1}, module.A)
+        module.B = int
+        assert dataconf.dict({"b": 1}, module.A) == module.A(1)

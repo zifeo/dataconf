@@ -149,12 +149,16 @@ def _toml_loads(s: str):
 def parse(
     conf: ConfigTree, clazz, strict: bool = True, ignore_unexpected: bool = False
 ) -> Any:
-    # § qx24fhf67@vs13x
+    # § qx24fhf67@hhjwp
     return _fill(hocon._tree(conf), clazz, strict, ignore_unexpected)
 
 
 def _fill(tree: Any, clazz, strict: bool, ignore_unexpected: bool) -> Any:
-    return parsing.__parse(tree, clazz, "", strict, ignore_unexpected)
+    load = parsing._Load(strict, ignore_unexpected, first_only=False, fields={}, met=[])
+    try:
+        return parsing.__parse(tree, clazz, "", load)
+    except parsing._Several as e:
+        raise e.as_one() from None
 
 
 def env_vars_parse(*args, **kwargs):
@@ -309,7 +313,7 @@ class Multi:
     def on(self, clazz: type) -> Any:
         # § one cd16kcq1b@gv761, yd1z0yvs1.a@h3tp0
         conf = trees._layer(trees._copied(self.confs))
-        # § one rmpjdhqng@j93kp, v0hqntrnc@z2px2
+        # § one rmpjdhqng@h5etg, v0hqntrnc@kx2cj
         return _fill(
             conf,
             clazz,

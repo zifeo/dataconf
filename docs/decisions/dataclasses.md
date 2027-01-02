@@ -18,7 +18,7 @@ The README example shows both shapes, `nested` for one object and `nested_list` 
 
 Python refuses to build a class that leaves an abstract method open, whatever the object holds. Its `TypeError` is no error that the class raised about its values, and letting it out ended a union whose next member fits (`test_abstract_dataclass_is_never_built`, `test_absent_section_of_an_abstract_dataclass`).
 
-A refusal ends the load, except where the type offers other candidates: the next one is then tried, as [alternatives.md](alternatives.md) says.
+A refused value fails the load, which still reads the other values to give all the mistakes at once, as [errors.md](errors.md) says. Where the type offers other candidates, the next one is tried, as [alternatives.md](alternatives.md) says.
 
 ## Names
 

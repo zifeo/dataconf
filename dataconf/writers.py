@@ -36,9 +36,9 @@ def _leaves(value: Any, keys: tuple = ()) -> Iterator[tuple[tuple, Any]]:
 
 
 def _leaf_place(keys: tuple) -> str:
-    # § vrzeva34k.j@pwats
+    # § vrzeva34k.j@tqav9
     return path_to_str(
-        "".join("[]" if isinstance(key, int) else f".{key}" for key in keys)
+        "".join(f"[{key}]" if isinstance(key, int) else f".{key}" for key in keys)
     )
 
 

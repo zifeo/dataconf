@@ -101,7 +101,7 @@ class TestToml:
         class A:
             xs: list[str | None]
 
-        with pytest.raises(ParseException, match="null list items"):
+        with pytest.raises(ParseException, match="null at"):
             dumps(A(xs=["a", None, "b"]), out="toml")
 
     def test_relativedelta_roundtrip(self) -> None:

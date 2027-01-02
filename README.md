@@ -216,9 +216,10 @@ writes the key for such fields, so that its output loads back as the same class.
 The instance given to `dump` itself is written without it.
 
 An exception raised by a dataclass, such as a `ValueError` in `__post_init__`,
-always ends the load and reaches the caller as it is, unless it is one of
-`dataconf.exceptions`, which counts as a refusal. A section left out of the
-config is built from its defaults, at any depth, when nothing in it is required.
+ends the load and reaches the caller as it is, unless it is one of
+`dataconf.exceptions`, which counts as a refusal. Where the config already holds
+a mistake, that mistake is given instead. A section left out of the config is
+built from its defaults, at any depth, when nothing in it is required.
 
 ### Objects that no text gives
 
@@ -299,6 +300,22 @@ Two variables that name the same key or list item, such as `PREFIX_A` and
 nested config, such as `PREFIX_NESTED__NAME`, wins over the text of
 `PREFIX_NESTED_`.
 
+### From a `.env` file
+
+`.env` reads the variables of the process, so let the tool that starts the
+program load the file, or [python-dotenv](https://github.com/theskumar/python-dotenv):
+
+```shell
+uv run --env-file .env python app.py
+```
+
+```python
+from dotenv import load_dotenv
+
+load_dotenv()
+conf = dataconf.env('PREFIX_', Config)
+```
+
 ### Without a prefix
 
 An empty prefix is refused. To read every variable of the process, say so with
@@ -319,6 +336,19 @@ capitals is read.
 Same as env vars parse (dashes are converted to underscore, e.g. `TEST_A` →
 `--test-a`). When arguments give the same key twice, the later one wins, and a
 whole list, `--ls- "[1]"`, replaces the items given before it.
+
+## Errors
+
+A config with several mistakes gives them all at once, with the exception of the
+first one, and stops after 100. An item of a list is named by its position from 0,
+as in `.servers[1].port`. The exceptions are in `dataconf.exceptions`.
+
+```
+dataconf.exceptions.TypeConfigException: several mistakes:
+- expected type <class 'int'> at .workers, got <class 'str'>
+- expected type <class 'app.Db'> at .db, no field "port" found
+- unexpected key(s) "prot" detected for type <class 'app.Db'> at .db
+```
 
 ## CLI usage
 

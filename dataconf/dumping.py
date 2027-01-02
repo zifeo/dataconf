@@ -37,6 +37,7 @@ from dataconf.exceptions import ParseException
 from dataconf.exceptions import TypeConfigException
 from dataconf.exceptions import path_to_str
 from dataconf.parsing import __parse
+from dataconf.parsing import _Load
 
 
 def _item_kinds(kinds: list[Any], place: int | None) -> list[Any]:
@@ -66,7 +67,10 @@ _YAML_KEYS = {bool, int, float, NoneType, date, datetime}
 def _loads_as(value: Any, member: Enum, strict: bool) -> bool:
     try:
         # silcrow:skip
-        return __parse(value, type(member), "", strict, False) is member
+        load = _Load(
+            strict, ignore_unexpected=False, first_only=True, fields={}, met=[]
+        )
+        return __parse(value, type(member), "", load) is member
     except TypeConfigException:
         return False
 
@@ -146,10 +150,10 @@ def _absent_is_none(f: dataclasses.Field, ftype: Any) -> bool:
 
 
 def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
-    # § zhqjzbth0@7tcwm
+    # § zhqjzbth0@h6rm0
     # A member may also be a path, whose own `name` hides the one of the member.
     if isinstance(value, Enum):
-        # § kphmn82k8.c@mt85y
+        # § kphmn82k8.c@tp44d
         by_value = _loads_as(value._value_, value, strict=True)
         return __generate(value._value_ if by_value else value._name_, path, out)
 
@@ -161,25 +165,25 @@ def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
 
     if isinstance(value, (list, tuple)):
         return [
-            __generate(e, f"{path}[]", out, _item_kinds(kinds, i))
+            __generate(e, f"{path}[{i}]", out, _item_kinds(kinds, i))
             for i, e in enumerate(value)
         ]
 
-    # § kphmn82k8@tjjv3
+    # § kphmn82k8@zkve3
     if isinstance(value, (PurePath, UUID)):
-        # § kphmn82k8.e@4cxkv
+        # § kphmn82k8.e@y04ws
         return str(value)
 
-    # § one kphmn82k8.a@6mvvm
+    # § one kphmn82k8.a@b3wmt
     if isinstance(value, (date, time)):
         return value.isoformat()
 
     if isinstance(value, bytes):
-        # § kphmn82k8.d@xbwn9
+        # § kphmn82k8.d@wf7bx
         try:
             return value.decode("utf-8")
         except UnicodeDecodeError as e:
-            # § vrzeva34k.c@rqvtf
+            # § vrzeva34k.c@j0vzz
             raise ParseException(
                 f"bytes that are not UTF-8 text at {path_to_str(path)}"
             ) from e
@@ -188,27 +192,25 @@ def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
         return _relativedelta_iso(value, path)
 
     if isinstance(value, timedelta):
-        # § kphmn82k8.b@nvj7a
+        # § kphmn82k8.b@8wqab
         return duration_isoformat(value)
     # § end kphmn82k8
 
     if value is None and out in ("toml", "properties"):
-        # § vrzeva34k.a@b8vqs
-        kind = "list items" if path.endswith("[]") else "dict values"
-        # § one vrzeva34k.j@nnn3t
-        raise ParseException(f"{out} cannot encode null {kind} at {path_to_str(path)}")
+        # § one vrzeva34k.a@ny24z, vrzeva34k.j@fvsg6
+        raise ParseException(f"{out} cannot encode null at {path_to_str(path)}")
 
     if isinstance(value, set) and out == "yaml":
         # PyYAML writes the items of a set itself.
         try:
             safe_dump(value)
         except YAMLError as e:
-            # § vrzeva34k.f@t19zc
+            # § vrzeva34k.f@v2py8
             raise ParseException(
                 f"YAML cannot hold an item of the set at {path_to_str(path)}: {e}"
             ) from e
 
-    # § one vrzeva34k.f@804tj
+    # § one vrzeva34k.f@4746a
     if value is None or isinstance(value, (bool, _OWN_TYPES.get(out, bool))):
         return value
 
@@ -222,7 +224,7 @@ def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
     if isinstance(value, float):
         return float(value)
 
-    # § one vrzeva34k.f@x783q
+    # § one vrzeva34k.f@rbzmk
     raise ParseException(f"cannot dump {type(value)} at {path_to_str(path)}")
 
 
@@ -250,7 +252,7 @@ def _generate_mapping(value: dict, path: str, out: str, kinds: Sequence[Any]):
     tree = {}
     texts = set()
     for k, v in value.items():
-        # § one kphmn82k8.f@765dj
+        # § one kphmn82k8.f@ae98p
         text = _key_text(k, path)
         if text in texts:
             # § vrzeva34k.e@wr5ke
