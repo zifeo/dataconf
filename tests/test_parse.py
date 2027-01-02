@@ -1,4 +1,6 @@
 import copy
+import logging
+import math
 import os
 import re
 import sys
@@ -6,8 +8,12 @@ import threading
 import typing
 from abc import ABC
 from abc import abstractmethod
+from argparse import Namespace
+from collections.abc import Callable
+from collections.abc import Hashable
 from collections.abc import Mapping
 from collections.abc import MutableMapping
+from collections.abc import Sequence
 from dataclasses import InitVar
 from dataclasses import dataclass
 from dataclasses import field
@@ -17,14 +23,18 @@ from datetime import date
 from datetime import datetime
 from datetime import time
 from datetime import timedelta
+from decimal import Decimal
 from enum import Enum
 from enum import IntEnum
 from pathlib import Path
+from types import ModuleType
 from typing import Annotated
 from typing import Any
 from typing import Final
 from typing import Literal
+from typing import NamedTuple
 from typing import NewType
+from typing import Protocol
 from typing import Union
 from uuid import UUID
 
@@ -35,6 +45,7 @@ from pytest_httpserver import HTTPServer
 import dataconf
 from dataconf import load
 from dataconf import loads
+from dataconf import multi
 from dataconf.exceptions import AmbiguousSubclassException
 from dataconf.exceptions import MalformedConfigException
 from dataconf.exceptions import MissingTypeException
@@ -1439,6 +1450,20 @@ class TestDataclasses:
         assert dataconf.dict({"port": 1, "ports": [2]}, A) == A(1, [2])
 
 
+class Named(Protocol):
+    name: str
+
+
+class Service(Named):
+    """A class that only the program builds, without an `__eq__`."""
+
+    name = "service"
+
+
+class PlainCoded(Coded):
+    pass
+
+
 class Level(Enum):
     LOW = 1
     HIGH = 2
@@ -1732,8 +1757,112 @@ class TestValues:
         assert loads("v = [1, [2, null]] # no JSON", Any) == {"v": [1, [2, None]]}
 
     def test_unsupported_annotation(self) -> None:
-        with pytest.raises(TypeConfigException):
-            dataconf.dict({"v": [1]}, dict[str, set[int]])
+        for value in ([1], {1}):
+            with pytest.raises(TypeConfigException, match="does not read this type"):
+                dataconf.dict({"v": value}, dict[str, set[int]])
+
+    @pytest.mark.parametrize(
+        "ftype,value",
+        [
+            (Decimal, Decimal("1.5")),
+            (logging.Logger, logging.getLogger("dataconf.test")),
+            (type(threading.Lock()), threading.Lock()),
+            (Service, Service()),
+            (Callable, print),
+            (object, Service()),
+            (Named, Service()),
+            (Coded, PlainCoded()),
+        ],
+    )
+    def test_instance_of_a_class_without_text(self, ftype: Any, value: Any) -> None:
+        for held in (ftype, ftype | None):
+            A = make_dataclass("A", [("v", held, field(default_factory=lambda: value))])
+            assert loads("", A).v is value
+            chain = multi.dict({"v": value}).dict({"n": 1}).dict({"l": [{"v": value}]})
+            got = chain.on(dict[str, held | int | list[dict[str, held]]])
+            assert type(got["v"]) is type(got["l"][0]["v"]) is type(value)
+            assert got["n"] == 1
+        Outer = make_dataclass("Outer", [("a", A, field(default_factory=A))])
+        assert type(loads("", Outer).a.v) is type(value)
+
+    def test_object_is_copied_where_python_can(self) -> None:
+        """Except a lock, a module or a generator, and a dataclass that holds one."""
+
+        @dataclass
+        class Client:
+            n: int = 1
+
+            def __post_init__(self) -> None:
+                self.lock = threading.Lock()
+
+        plain = Namespace(v=[1])
+        kept = [threading.Lock(), math, (i for i in [1]), Client()]
+        chain = multi.dict({"a": plain, "l": [{"b": plain}, *kept]})
+        for _ in range(2):
+            got = chain.on(Any)
+            assert got["a"] == got["l"][0]["b"] == Namespace(v=[1])
+            assert all(x is y for x, y in zip(got["l"][1:], kept, strict=True))
+            got["a"].v.append(2)
+            got["l"][0]["b"].v.append(2)
+        whole = multi.dict({"a": plain, "b": plain}).on(Any)
+        assert whole["a"] is whole["b"] is not plain
+
+        held = dataconf.dict({"v": kept[3]}, dict[str, Client])
+        assert held["v"] is kept[3]
+
+        default = Service()
+        default.tags = [1]
+
+        @dataclass(frozen=True)
+        class Frozen:
+            plain: Service = default
+            module: ModuleType = math
+
+        A = make_dataclass("A", [("f", Frozen, Frozen())])
+        loads("", A).f.plain.tags.append(2)
+        got = loads("", A).f
+        assert (got.plain.tags, got.module) == ([1], math)
+
+    def test_enum_member_that_is_a_tuple(self) -> None:
+        class Size(NamedTuple):
+            x: int
+
+        class Pair(tuple, Enum):
+            ONE = (1, 2)
+
+        class Sized(Size, Enum):
+            ONE = (1,)
+
+        for clazz in (Pair, Sized):
+            one = clazz.ONE
+            A = make_dataclass(
+                "A",
+                [
+                    ("c", clazz, one),
+                    ("l", list[clazz], field(default_factory=lambda one=one: [one])),
+                ],
+            )
+            Outer = make_dataclass("Outer", [("a", A, field(default_factory=A))])
+            assert loads("", Outer).a == A(one, [one])
+            assert dataconf.dict({"c": one, "l": [one]}, A) == A(one, [one])
+
+    @pytest.mark.parametrize("ftype", [Decimal, Service, Hashable, Sequence])
+    def test_text_for_a_class_without_text(self, ftype: Any) -> None:
+        for value in ("1.5", 1.5, None, [1], {"a": 1}):
+            for declared in (ftype, ftype | int):
+                with pytest.raises(TypeConfigException, match=r" at \.v, got") as e:
+                    dataconf.dict({"v": value}, dict[str, declared])
+                if value is not None:
+                    assert "does not read this type from text" in str(e.value)
+
+    def test_object_points_to_any(self) -> None:
+        text = "v { _type = tests.test_parse.Leaf, a = 2 }"
+        for conf in (text, "v = text", "v = 1", "v = null", "v = []"):
+            with pytest.raises(TypeConfigException, match=r" at \.v, got .*`Any`"):
+                loads(conf, dict[str, object])
+        A = make_dataclass("A", [("v", object, field(default_factory=Leaf))])
+        assert loads("", A) == A(Leaf())
+        assert "_type" not in dataconf.dumps(A(Leaf()), out="json")
 
 
 class TestAlternatives:
@@ -1976,6 +2105,128 @@ class TestAlternatives:
             dataconf.dict({**conf, "extra": 1}, P, ignore_unexpected=True)
         with pytest.raises(AmbiguousSubclassException):
             dataconf.dict({"x": 1}, Base, ignore_unexpected=True)
+
+    def test_tree_is_read_once(self) -> None:
+        reads = []
+
+        class Node:
+            pass
+
+        class Rule:
+            pass
+
+        @dataclass
+        class Group(Node):
+            children: list[Node]
+            title: str
+
+        @dataclass
+        class Section(Node):
+            children: list[Node]
+            name: str
+
+        @dataclass
+        class And(Rule):
+            children: list[Rule]
+            kind: Literal["and"]
+
+        @dataclass
+        class Or(Rule):
+            children: list[Rule]
+            kind: Literal["or"]
+
+        @dataclass
+        class End(Node, Rule):
+            end: int
+
+            def __post_init__(self) -> None:
+                reads.append(self.end)
+
+        def tree(end: dict) -> dict:
+            for i in range(12):
+                end = {"children": [end], ("name", "title")[i % 2]: "n"}
+            return end
+
+        def rules(end: dict) -> dict:
+            for i in range(12):
+                end = {"children": [end], "kind": ("and", "or")[i % 2]}
+            return end
+
+        for ftype, build in (
+            (Node, tree),
+            (Group | Section | End, tree),
+            (Rule, rules),
+        ):
+            reads.clear()
+            dataconf.dict(build({"end": 1}), ftype)
+            assert reads == [1]
+            for end in ({"end": "x"}, {"ends": 1}):
+                with pytest.raises(TypeConfigException) as e:
+                    dataconf.dict(build(end), ftype)
+                assert len(str(e.value)) < 15_000
+
+    def test_keys_are_checked_before_values(self) -> None:
+        for ignore_unexpected in (False, True):
+            conf = {"v": {"x": "text", "zeta": 1, "alpha": 2, "mid": 3}}
+            with pytest.raises(
+                TypeConfigException if ignore_unexpected else UnexpectedKeysException,
+                match=r"\.v\.x" if ignore_unexpected else '"zeta, alpha, mid"',
+            ):
+                dataconf.dict(
+                    conf, dict[str, First], ignore_unexpected=ignore_unexpected
+                )
+
+    def test_class_defined_again_replaces_the_former(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        module = ModuleType("defined_again")
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+        def run(cell: str) -> None:
+            exec(f"from dataclasses import dataclass\n{cell}", vars(module))  # noqa: S102
+
+        run("class P: ...\nclass Other(P): ...")
+        for slots in (False, True):
+            impl = f"@dataclass(slots={slots})\nclass Impl(P):\n    x: int = "
+            under = f"@dataclass(slots={slots})\nclass Under(Impl):\n    y: int = 0"
+            former = []
+            run(impl + "1")
+            run(under)
+            former += [module.Impl, module.Under]
+            run(impl + "2")
+            for conf in ({}, {"_type": "Impl"}):
+                assert type(dataconf.dict(conf, module.P)) is module.Impl
+            # Nothing has replaced the subclass of the former definition.
+            assert type(dataconf.dict({"y": 1}, module.P)) is former[1]
+            run(under)
+            assert type(dataconf.dict({"y": 1}, module.P)) is module.Under
+            former.append(module.Impl)
+            run(impl.replace("(P)", "(Other)") + "3")
+            assert dataconf.dict({"_type": "Impl"}, module.P) == module.Impl(3)
+
+    @pytest.mark.parametrize("slots", [False, True])
+    def test_classes_of_one_name_made_by_a_function(self, slots: bool) -> None:
+        class P:
+            pass
+
+        def define(name: str) -> type:
+            @dataclass(slots=slots)
+            class Impl(P):
+                __annotations__ = {name: int}
+
+            return Impl
+
+        made = [define(name) for name in ("a", "b")]
+        made += [
+            make_dataclass("Made", [(name, int)], bases=(P,), slots=slots)
+            for name in ("c", "d")
+        ]
+        for clazz, name in zip(made, "abcd"):
+            assert dataconf.dict({name: 1}, P) == clazz(1)
+        twins = [define("e"), define("e")]
+        with pytest.raises(AmbiguousSubclassException):
+            dataconf.dict({"e": 1}, P)
+        assert len(twins) == 2
 
     def test_slots_subclass_is_one_subclass(self) -> None:
         class P:

@@ -14,7 +14,7 @@ A missing setting, a misspelled one and a class that forgets a type are correcte
 
 | row | mistake | exception |
 | --- | --- | --- |
-| (a) | a value or a mapping key that does not have its declared type, whose `_type` names another class, or whose declared type dataconf does not support, cannot resolve, or cannot build since it is abstract | `TypeConfigException` |
+| (a) | a value or a mapping key that does not have its declared type, whose `_type` names another class, or whose declared type dataconf can neither read nor check, cannot resolve, or cannot build since it is abstract | `TypeConfigException` |
 | (b) | a value that no type of its union, or no subclass of its interface, accepts, whatever the reason of each | `TypeConfigException` |
 | (c) | a field that must have a value and has none, a null for a list, a tuple or a mapping, or a wrong number of items for a tuple | `MalformedConfigException` |
 | (d) | a key that the class does not know | `UnexpectedKeysException` |

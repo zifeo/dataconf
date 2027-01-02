@@ -183,6 +183,16 @@ text is read and written by the rules of HOCON: text may stand between quotes,
 and `foo.0` is the first item of the list `foo`. In both formats `a.b` is two
 levels and `"a.b"` is one key, written in an object, `labels { "a.b" = 1 }`.
 
+Quote any HOCON text that opens with a number and a unit, `true`, `false` or
+`null`: pyhocon reads that part first, and `model = 3d-model` loads as
+`relativedelta(days=+3)-model`. Write `model = "3d-model"`.
+
+Do not load HOCON from a URL you do not trust: an `include` in its text can read
+a file of your machine. A relative `include` behind a URL is not found.
+
+A YAML mapping that gives one key twice is refused. A key that `<<` merges in may
+be given again.
+
 A `date` or a `datetime` needs its day: `2000-01` is refused. JSON output writes
 an infinite number as `Infinity`, which dataconf reads back and standard JSON
 does not know.
@@ -209,6 +219,26 @@ An exception raised by a dataclass, such as a `ValueError` in `__post_init__`,
 always ends the load and reaches the caller as it is, unless it is one of
 `dataconf.exceptions`, which counts as a refusal. A section left out of the
 config is built from its defaults, at any depth, when nothing in it is required.
+
+### Objects that no text gives
+
+A field may take an object that your program builds, such as a `Decimal` or a
+logger, from its default or from `dataconf.dict`. A text for such a field is
+refused:
+
+```python
+@dataclass
+class Config:
+    name: str
+    price: Decimal = Decimal('1.5')
+    log: logging.Logger = logging.getLogger('app')
+```
+
+An instance of a `NamedTuple`, an `OrderedDict`, a `defaultdict` or a `Counter` is
+read as a plain list or dict, so a field of that class is refused, and so is a type
+with parameters, such as `Callable[[int], int]` or `set[int]`.
+
+Declare `Any`, and not `object`, for a field that takes any value of the config.
 
 ## Parse env vars
 

@@ -122,7 +122,11 @@ A large object is tedious to spell one variable at a time, so a variable may hol
 
 - (b) If the text is no valid config, or a required `${NAME}` is found in neither place, then the load fails with a `ParseException` that names the variable.
 
+- (c) If HOCON cannot read the text or combine its values, then the message leaves the text out, and gives the line and the character of a mistake of grammar.
+
 The README calls the reference "useful for aliases": `PREFIX_SUB_="{ value: ${PREFIX_VAR} }"` gives `value` the text of `PREFIX_VAR`. pyhocon resolves a reference inside an object only, and fails with an error about its own classes on a text that is a list, such as `[${NAME}]`. dataconf gives it that list inside an object when the text opens with the bracket, and a comment before the bracket still fails (`test_nested_config_reads_the_environment`). `test_bad_nested_config` and `test_env_missing_substitution_is_parse_exception` hold the refusals. The name matters there, since one faulty text is hard to find among all the variables of a process, as the report of issue #213 shows.
+
+A variable often holds a password, and a failure ends up in the logs. `P_DB_=hunter2`, with an underscore too many, used to print the grammar of the parser over 2,500 characters and the word it met. Neither the message nor the traceback holds it now (`test_bad_nested_config_keeps_its_text_out`). A file or a text the caller names still has its broken line quoted, since its author needs it.
 
 JSON text is HOCON text too, and [sources](sources.md) says how it is decoded. The key `_type`, which selects a subclass in [alternatives](alternatives.md), is given in a nested config, `P_V_="{ _type: X }"`: a flat name would need the three underscores that the grammar refuses.
 

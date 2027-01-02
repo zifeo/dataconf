@@ -44,6 +44,18 @@ dataconf writes no HOCON parser. Issue #50 describes pyhocon as the library "to 
 
 An include is one of those rules: pyhocon logs a warning for a file it cannot include and goes on, and `include required(...)` makes it fail. `test_properties_list_indexes` reads `foo.0 = bar` as the first item of a list. Java allows more in a properties file, such as `!` comments, and pull requests #271 and #273 leave those to the third party.
 
+pyhocon changes a setting that pyparsing keeps for the whole process, the characters that count as spaces, and puts it back only when the text is right. Two loads in two threads then read each other's setting and refuse good text, and after one broken config every other library built on pyparsing misreads its own input. A program meets the first when its workers load at their start, and the second when it catches the failure and goes on.
+
+**§ <a id="b0ez9w8ym">b0ez9w8ym</a> Reading HOCON text, in a load or in the check of a dump, leaves the settings of pyparsing as the program had them, even when the text is refused.**
+
+- (a) When several threads read HOCON text, each reading waits for the one before it.
+
+The wait covers what the text includes, so a slow URL there holds the HOCON loads of the other threads. A load started inside another one, by a log handler or a signal handler, goes on at once. Another library that builds a parser of pyparsing in a second thread, or a program that calls pyhocon itself there, can still meet the changed setting, which only pyhocon can avoid. `test_reading_hocon_leaves_pyparsing_as_it_was`, `test_hocon_in_several_threads` and `test_load_inside_a_load` hold the law.
+
+An include can also bring in what nobody expected. A text that comes from a URL names its includes itself: `include "/etc/secret"` reads that file of the machine that loads, and `include "part.conf"` finds nothing, since pyhocon opens the joined address as a local file. The README asks its reader to load HOCON only from a URL they trust.
+
+pyhocon reads a duration, a boolean or a null before the word it is joined to, so `3d-model` and `true story` do not give the text that stands there. The source text is gone when dataconf sees the value, and the README asks for quotes.
+
 JSON is the exception within that path. HOCON is described as a superset of JSON, but the reader does not keep that promise: it leaves the escape `\u00e9` as six characters, and drops an empty string from a list. Python's `json.dump` writes such escapes by default, so an accented name in a generated file would arrive damaged and without an error. Pull request #273 fixed the escapes, and `test_json_unicode_escape` holds them. The same text must mean the same config wherever it comes from, the nested configs of [environment and arguments](environment-and-arguments.md) included.
 
 **§ <a id="bdyazmbqn">bdyazmbqn</a> Where the HOCON format applies, a text that is a JSON object or array is decoded by the rules of JSON, keys included, be it a string, a file, a URL or a config nested in a variable or an argument.**
@@ -55,6 +67,16 @@ JSON is the exception within that path. HOCON is described as a superset of JSON
 The README sample `{ name: Test }` depends on that second reading, since HOCON also opens with a brace. Python's module also reads `NaN` and `Infinity`, and writes them, so a dump that holds one loads again. A whole number of more digits than Python reads, 4300 by default, is JSON all the same, and the load refuses it as YAML and TOML text do.
 
 JSON itself leaves a repeated key open. The text is a HOCON text too, and HOCON answers under "Duplicate keys and object merging" in its specification.
+
+YAML and TOML forbid it. The TOML reader refuses such a text, and the YAML reader kept the last value without a word: a file that opens a second `db:` after a bad merge lost its first section, and the program started on the defaults of the class.
+
+**§ <a id="thwrdfth0">thwrdfth0</a> If a YAML mapping gives one key twice, then the load fails with a `ParseException` that names the key and its line.**
+
+- (a) Two keys are the same when YAML reads them as values that Python holds equal, such as `1`, `0x1` and `true`.
+
+- (b) A merge, written `<<`, may bring a key that the mapping gives too, and the value of the mapping counts.
+
+Merging the two mappings, as HOCON does, would give YAML a meaning that no other reader of the same file has. `1` and `true` are two keys for YAML, and one for the Python dict that holds them, so one value would be lost (`test_yaml_key_given_twice`, `test_yaml_merge_keys`).
 
 ## A key is one name
 
@@ -75,6 +97,10 @@ An empty name fills no field, and a path cannot show it, so a config that holds 
 Files and URLs hold bytes, and the values must not depend on where the program runs. Read with the encoding of the machine, a YAML file that holds `é` loads as `Ã©` under a Latin-1 locale, without an error. pyhocon reads its files as UTF-8, `tomllib` accepts nothing else, and `Multi.url` decodes UTF-8 for each format.
 
 **§ <a id="hzfwt46w3">hzfwt46w3</a> dataconf decodes files and URLs as UTF-8 in every format, whatever the locale of the machine.**
+
+- (a) When the content opens with the byte order mark of UTF-8, dataconf reads what follows it.
+
+Some Windows tools write that mark. YAML allows it, and the other readers refused the file at its first character, with a message that showed nothing wrong, since the mark is invisible (`test_byte_order_mark`).
 
 YAML and Python dicts allow keys that are not text, such as `1` or `true`, while HOCON, JSON and TOML have only text keys and a field name is text. Pull request #273 added the conversion, and `test_yaml_non_str_keys` expects `1` as `"1"` and `true` as `"True"`.
 

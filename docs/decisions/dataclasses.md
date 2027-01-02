@@ -72,6 +72,8 @@ A null is something the author wrote. The review of pull request #152 asked what
 
 - (c) The load copies each value that it takes from the instance, so that a change to a result stays out of the next load.
 
+- (d) If Python cannot copy a value of the instance, such as a module or a generator, then the load takes the value itself.
+
 Issues #97 and #219 reported that a default factory that returned a dataclass failed the load, first at one level, then at two, with a message that expected a class and got the same class. Pull requests #98 and #220 answered by turning the instance into config data and reading it again. `test_nested_with_defaults`, `test_deeply_nested_with_defaults` and `test_default_factory_dataclass_list` hold the cases since.
 
 Programs rely on what that reading gives. A field of the instance written `"P1D"` becomes a duration, also inside a list or a mapping. The instance fills a field declared `Any` or `dict[str, int]` as a mapping. The class builds the object again, so an attribute that cannot be copied, such as a lock made in `__post_init__`, is made anew.
@@ -84,7 +86,7 @@ A mapping has no constructor to compute a field, so an instance read as data giv
 
 Two other designs lost. Always copying the instance fails on the lock above, and skips what `__post_init__` derives from a converted field. Reading the fields and falling back on an unchecked copy where that fails kept a wrong value in silence, and the class only where a subclass happened to add a field.
 
-One limit follows from the copies: an attribute that cannot be copied fails the load there. A key of a dictionary inside the instance keeps its dots, since the program wrote a key and no path.
+One limit follows from the copies: an instance copied as a whole fails the load where one of its attributes cannot be copied. A key of a dictionary inside the instance keeps its dots, since the program wrote a key and no path.
 
 Python shares a plain default between all the instances of a class, and allows a frozen instance or a tuple there, which may hold a list. Without the copies, a change to one result would show in the next load (`test_default_instance_is_not_shared`).
 
@@ -94,7 +96,15 @@ Python shares a plain default between all the instances of a class, and allows a
 
 - (a) Where the caller sets `ignore_unexpected`, the load drops these keys at every depth and fills the rest.
 
+- (b) The load checks the keys of an object, those that are missing and those that nothing takes, before it reads the values of the object.
+
+- (c) The refusal names several unexpected keys in the order in which the config gives them.
+
+- (d) Of the values of an object, the load reads those that are neither an object nor a list first.
+
 An unknown key tells two classes apart: in `test_name_conflict_19`, which comes from issue #19, two subclasses share `file_path`, and only the refusal of `engine` or `sep` says which one the config describes. The refusal also keeps a misspelled key from being dropped in silence. `test_ignore_unexpected` and `test_misformat` hold the refusal.
+
+The keys cost little to check, and a value may hold a whole tree. In a tree of menus or filters, each object is tried against several classes. Read before the keys, the objects below it are read once per class at each level, so two classes and a depth of fourteen took ten seconds, and one typo gave a message of fourteen million characters. With the keys first, then the plain values, each object is read once where its keys or a plain value, such as `kind: Literal["and"]`, leave one class. Where two classes differ only by an object or a list, the objects below are still read once for each, and `_type` avoids it. An object with two mistakes reports the key before the value, and the plain value before the nested one (`test_tree_is_read_once`, `test_keys_are_checked_before_values`).
 
 Some sources carry keys meant for others. The program of issue #213 reads a whole environment after its file and sets `ignore_unexpected` to keep only its own settings. Commit 7c2c637 added the option "to ignore unwanted keys", and `test_ignore_unexpected` holds it too. How the option travels along a chain of sources is in [layering.md](layering.md), and what `_type` selects is in [alternatives.md](alternatives.md).
 

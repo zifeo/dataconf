@@ -76,4 +76,8 @@ The project met both halves of the problem. `Multi.env` once relaxed a flag shar
 
 - (a) `on` builds each result from a copy of the chain's sources, so neither building a result nor changing it alters what the chain holds.
 
+- (b) If Python cannot copy an object that a Python dict gives, such as a module or a generator, then every result of the chain holds that same object.
+
+The copy used to fail the load with the `TypeError` of Python. Sharing every object that no config format could write lost: a change to a plain object, such as an `argparse.Namespace`, would show in the next result. A dataclass instance that holds a lock cannot be copied either, and is shared as a whole. [Unread classes](values/unread-classes.md) says which field takes such an object.
+
 What a result takes from the defaults of its class is the matter of [dataclasses](dataclasses.md).

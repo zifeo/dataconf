@@ -3,6 +3,7 @@ import dataclasses
 import json
 import re
 import sys
+import threading
 import typing
 from collections.abc import Iterable
 from collections.abc import Iterator
@@ -22,6 +23,7 @@ from inspect import getargs
 from inspect import isabstract
 from inspect import isclass
 from itertools import product
+from operator import attrgetter
 from pathlib import Path
 from pathlib import PurePath
 from types import UnionType
@@ -48,6 +50,7 @@ from pyhocon import HOCONConverter
 from pyhocon.config_tree import ConfigTree
 from pyhocon.config_tree import NoneValue
 from pyhocon.exceptions import ConfigException
+from pyhocon.exceptions import ConfigWrongTypeException
 from yaml import YAMLError
 from yaml import safe_dump
 
@@ -94,15 +97,15 @@ def _listed_number(text: str, listed: Sequence[Any]) -> Any:
     return text
 
 
-def __parse_type(value: Any, clazz: type, path: str, check: bool):
-    # § bzb4axdr8@gvcjb
+def __parse_type(value: Any, clazz: type, path: str, check: bool, hint: str = ""):
+    # § bzb4axdr8@pvvr8
     if check:
         return value
 
-    # § one n5qb359q3.a@7rhg3
+    # § one n5qb359q3.a@z69w0
     raise TypeConfigException(
-        # § one ky5cfc0qb.a@qfy87
-        f"expected type {clazz} at {path_to_str(path)}, got {_given_type(value)}"
+        # § one ky5cfc0qb.a@pepp2
+        f"expected type {clazz} at {path_to_str(path)}, got {_given_type(value)}{hint}"
     )
 
 
@@ -181,6 +184,9 @@ _ANNOTATION_ERRORS = (
     ValueError,
 )
 
+# Reentrant, since a signal handler or a log handler may load during a load.
+_PYHOCON_LOCK = threading.RLock()
+
 UNPREFIXED = "UNSAFE_UNPREFIXED"
 _ENV_KEY_PARTS = re.compile(r"(\d+)")
 # An empty part, or a word after the index of a list, as in a_0_b.
@@ -192,11 +198,13 @@ _DICT_ORIGINS = {dict, MappingAbc, MutableMapping}
 # The classes that hold one value or items. Any other plain class is an interface.
 _VALUE_CLASSES = (
     NoneType,
+    bool,
     int,
     float,
     str,
     bytes,
     date,
+    datetime,
     time,
     timedelta,
     relativedelta,
@@ -205,8 +213,11 @@ _VALUE_CLASSES = (
     Enum,
     list,
     tuple,
+    set,
     MappingAbc,
 )
+
+_UNREAD = ", and dataconf does not read this type from text"
 
 # What a format writes beside text, numbers, booleans and null.
 _OWN_TYPES = {"yaml": set, "hocon": Decimal, "toml": Decimal, "properties": Decimal}
@@ -237,10 +248,27 @@ class _Instance(dict):
     of: Any
 
 
+def _copied(value: Any) -> Any:
+    """A copy, in which an object that Python cannot copy is itself."""
+    # § yd1z0yvs1.b@h6ske
+    try:
+        return copy.deepcopy(value)
+    # A class may refuse its copy with any exception.
+    except Exception:  # noqa: BLE001
+        if isinstance(value, dict):
+            return {k: _copied(v) for k, v in value.items()}
+        if type(value) in (list, tuple):
+            return type(value)(_copied(v) for v in value)
+        return value
+
+
 def _default_tree(value: Any, inside: bool = False) -> Any:
     """A default in which each dataclass instance is an object to read."""
+    # A member may also be a tuple or a dataclass instance.
+    if isinstance(value, Enum):
+        return value
     if is_dataclass(value) and not isinstance(value, type):
-        # § x1frjcha0@zskd9
+        # § x1frjcha0@g8qph
         tree = _Instance(
             (f.name, _default_tree(getattr(value, f.name), True))
             for f in fields(value)
@@ -252,8 +280,8 @@ def _default_tree(value: Any, inside: bool = False) -> Any:
         return {k: _default_tree(v, inside) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_default_tree(v, inside) for v in value]
-    # § one x1frjcha0.c@k3556
-    return copy.deepcopy(value) if inside else value
+    # § one x1frjcha0.c@cs0h3, x1frjcha0.d@6dwe0
+    return _copied(value) if inside else value
 
 
 def _parts(value: dict) -> list[dict]:
@@ -302,9 +330,9 @@ def _loads_as(value: Any, member: Enum, strict: bool) -> bool:
 
 def _key_text(key: Any, path: str) -> str:
     if isinstance(key, Enum):
-        value = key.value
+        value = key._value_
         text = str.__str__(value) if isinstance(value, str) else str(value)
-        return text if _loads_as(text, key, strict=False) else key.name
+        return text if _loads_as(text, key, strict=False) else key._name_
     if isinstance(key, (bytes, timedelta, relativedelta)):
         # str() of these is no text that their type loads from.
         # silcrow:skip
@@ -313,23 +341,25 @@ def _key_text(key: Any, path: str) -> str:
 
 
 def _tree(value: Any, path: str = "") -> Any:
-    # § kv8z0tn7w@63ydb
+    # § kv8z0tn7w@ha8kb
+    if isinstance(value, Enum):
+        return value
     if isinstance(value, MappingAbc):
         hocon = isinstance(value, ConfigTree)
         tree = {}
         # ConfigTree splits the keys it is asked for at their dots.
         for k, v in dict.items(value) if hocon else value.items():
-            # § one syfs37wmc@px40s, yfywyagwv.a@gh06n
+            # § one syfs37wmc@rw30z, yfywyagwv.a@t5dhj
             key = k.strip('"') if hocon else _key_text(k, path)
             if key == "":
-                # § yfywyagwv.b@j18qe
+                # § yfywyagwv.b@v4fs9
                 raise ParseException(f"empty key at {path_to_str(path)}")
             if key in tree:
-                # § syfs37wmc.a@tfzq2
+                # § syfs37wmc.a@wd50j
                 raise ParseException(
                     f"two keys have the text form {key!r} at {path_to_str(path)}"
                 )
-            # § one yfywyagwv@z9bj5
+            # § one yfywyagwv@12623
             tree[key] = _tree(v, f"{path}.{key}")
         return tree
     if isinstance(value, list):
@@ -344,6 +374,24 @@ def _json_object(pairs: list[tuple[str, Any]]) -> dict:
     return _merge([{k: v} for k, v in pairs])
 
 
+def _pyhocon_parse(text: str, basedir: str | None) -> Any:
+    # § one b0ez9w8ym.a@676st
+    with _PYHOCON_LOCK:
+        # pyhocon changes the spaces that pyparsing skips in the whole process, and
+        # leaves them changed when it refuses the text.
+        # § b0ez9w8ym@qh9km
+        spaces = pyparsing.ParserElement.DEFAULT_WHITE_CHARS
+        try:
+            return ConfigFactory.parse_string(text, basedir)
+        finally:
+            pyparsing.ParserElement.set_default_whitespace_chars(spaces)
+
+
+def _syntax_place(e: pyparsing.ParseBaseException) -> str:
+    # § one ky5cfc0qb.b@5pct3
+    return f"parsing failure line {e.lineno} character {e.col}"
+
+
 def _parse_hocon(text: str, basedir: str | None = None) -> Any:
     # pyhocon keeps the escapes of JSON as they are and drops empty list items.
     if text.lstrip()[:1] in ("{", "["):
@@ -355,14 +403,14 @@ def _parse_hocon(text: str, basedir: str | None = None) -> Any:
             pass
         else:
             return _tree(data)
-    # § one bxztamats@ygfmg
+    # § one bxztamats@45yhs
     try:
-        return _tree(ConfigFactory.parse_string(text, basedir))
+        return _tree(_pyhocon_parse(text, basedir))
     except AttributeError:
         if not text.lstrip().startswith("["):
             raise
         # pyhocon resolves a reference inside an object alone.
-        return _tree(ConfigFactory.parse_string(f'"[]" = {text}', basedir))["[]"]
+        return _tree(_pyhocon_parse(f'"[]" = {text}', basedir))["[]"]
 
 
 def _type_hints(clazz: type) -> dict[str, Any]:
@@ -478,7 +526,7 @@ def _with_day(text: str) -> str:
 
 
 def _relativedelta_iso(value: relativedelta, path: str) -> str:
-    # § kphmn82k8.b@k6csx
+    # § kphmn82k8.b@3qg9t
     parts = {
         unit: getattr(value, unit)
         for unit in (
@@ -491,10 +539,14 @@ def _relativedelta_iso(value: relativedelta, path: str) -> str:
             "microseconds",
         )
     }
-    duration = Duration(**parts)
-    text = duration_isoformat(duration)
-    if relativedelta(**parts) != value or parse_duration(text) != duration:
-        # § vrzeva34k.d@ca5sz
+    try:
+        duration = Duration(**parts)
+        text = duration_isoformat(duration)
+        same = relativedelta(**parts) == value and parse_duration(text) == duration
+    except (ValueError, OverflowError):
+        same = False
+    if not same:
+        # § vrzeva34k.d@qj7eb
         raise ParseException(
             f"no ISO 8601 duration expresses {value!r} at {path_to_str(path)}"
         )
@@ -512,7 +564,7 @@ def _absent_section(owners: tuple[type, ...], name: str, clazz: type, path: str)
     if clazz in owners:
         # § dmv805kg4.g@9q0q9
         raise MalformedConfigException(f"{refusal}, since it requires itself")
-    # § dmv805kg4.c@pvh38
+    # § dmv805kg4.c@868bw
     args = {}
     for f, ftype in _constructor_args(clazz):
         if f.default is not MISSING or f.default_factory is not MISSING:
@@ -529,9 +581,25 @@ def _absent_section(owners: tuple[type, ...], name: str, clazz: type, path: str)
     return clazz(**args)
 
 
+def _is_replaced(c: type, clazz: type) -> bool:
+    """Whether the module of a subclass now holds another definition of it."""
+    # § cw5wwagxy.g@11vr2
+    try:
+        # The name of a class made in a function leads nowhere.
+        held = attrgetter(c.__qualname__)(sys.modules[c.__module__])
+    except (AttributeError, KeyError):
+        return False
+    return (
+        held is not c
+        and isclass(held)
+        and issubclass(held, clazz)
+        and (held.__module__, held.__qualname__) == (c.__module__, c.__qualname__)
+    )
+
+
 def _dataclass_children(clazz: type) -> list[list[type]]:
     """The dataclasses below the class, the nearest first, level by level."""
-    # § cw5wwagxy@632b3
+    # § cw5wwagxy@9h0st
     levels = []
     level = [clazz]
     while level:
@@ -543,8 +611,11 @@ def _dataclass_children(clazz: type) -> list[list[type]]:
             # Called on `type` itself, parent.__subclasses__() would miss its argument.
             for c in type.__subclasses__(parent)
         }
+        # A replaced class may still have subclasses of its own.
         level = sorted(children.values(), key=lambda c: c.__name__)
-        levels.append([c for c in level if is_dataclass(c)])
+        levels.append(
+            [c for c in level if is_dataclass(c) and not _is_replaced(c, clazz)]
+        )
     return levels
 
 
@@ -563,19 +634,19 @@ def _type_name(clazz: type, kinds: Sequence[Any]) -> str | None:
     parts = f"{clazz.__module__}.{clazz.__name__}".split(".")
     names = [".".join(parts[i:]) for i in reversed(range(len(parts)))]
     # A module imported later may add a subclass of any name to an interface.
-    # § one hryhec8mm.b@gmbvt
+    # § one hryhec8mm.b@7950b
     if any(
         isclass(kind)
-        and kind is not Any
+        and kind not in (Any, object)
         and not is_dataclass(kind)
         and not issubclass(kind, _VALUE_CLASSES)
         for kind in kinds
     ):
         return names[-1]
-    # § one hryhec8mm@mr17x
+    # § one hryhec8mm@7ez5f
     if len(classes) < 2:
         return None
-    # § one hryhec8mm.a@zv2ya
+    # § one hryhec8mm.a@jvp6w
     for name in names:
         if not any(_is_named(other, name) for other in classes - {clazz}):
             return name
@@ -661,8 +732,8 @@ def __parse(value: any, clazz: type, path: str, strict: bool, ignore_unexpected:
         return _parse_written(value, clazz, path)
 
     if not isclass(clazz):
-        # § bzb4axdr8@9b0z9
-        return __parse_type(value, clazz, path, False)
+        # § bzb4axdr8@qfyc8
+        return __parse_type(value, clazz, path, False, _UNREAD)
     return _parse_interface(value, clazz, path, strict, ignore_unexpected)
 
 
@@ -692,30 +763,31 @@ def _parse_dataclass(
         )
 
     fs = {}
+    given = []
     constructor_args = list(_constructor_args(clazz))
     value = _one_spelling(value, [f.name for f, _ in constructor_args], path)
 
-    # § one gvq8v43gc.e@svekn
+    # § one gvq8v43gc.e@g1a3b
     name = None if _has_type_field(clazz) else value.get("_type")
-    # § one gvq8v43gc.c@ej6h8
+    # § one gvq8v43gc.c@mek9k
     if name not in (None, "") and not _is_named(clazz, name):
-        # § one gvq8v43gc.d@fhc0x, n5qb359q3.a@kckzt
+        # § one gvq8v43gc.d@760s7, n5qb359q3.a@x6p27
         raise TypeConfigException(
             f"expected type {clazz} at {path_to_str(path)}, and '_type' names {name!r}"
         )
 
     for f, ftype in constructor_args:
-        # § one ky5cfc0qb.d@7n6h9
+        # § one ky5cfc0qb.d@j7syk
         fpath = f"{path}.{f.name}"
-        # § one dmv805kg4@eq3gx
+        # § one dmv805kg4@rhg1r
         if f.name in value:
-            # § one hxnwcjcys@ppt9q, dmv805kg4.f@4a2ww
+            # § one hxnwcjcys@rh568, dmv805kg4.f@8mf69
             val = value[f.name]
         elif f._field_type is dataclasses._FIELD_INITVAR and f.default is not MISSING:
-            # § hje7mp07j.b@5hnfr
+            # § hje7mp07j.b@byba4
             continue
         elif f.default_factory is not MISSING or f.default is not MISSING:
-            # § dmv805kg4.a@dtgfe
+            # § dmv805kg4.a@tfsnf
             val = _default_tree(
                 f.default_factory() if f.default is MISSING else f.default
             )
@@ -726,7 +798,7 @@ def _parse_dataclass(
 
         elif is_optional(ftype):
             # Optional not found
-            # § dmv805kg4.b@vpmrr
+            # § dmv805kg4.b@ejgcf
             fs[f.name] = None
             continue
 
@@ -735,25 +807,35 @@ def _parse_dataclass(
             continue
 
         else:
-            # § dmv805kg4.e@eqrta
+            # § dmv805kg4.e@kmtsj
             raise MalformedConfigException(
                 f'expected type {clazz} at {path_to_str(path)}, no field "{f.name}" found'
             )
 
-        # § one ky5cfc0qb@n0yk0
-        fs[f.name] = __parse(val, ftype, fpath, strict, ignore_unexpected)
+        # A tree would otherwise be read once per candidate class at each of its levels.
+        # § one hy1a8pc0m.b@90t4w
+        given.append((f.name, val, ftype, fpath))
 
-    # § hy1a8pc0m@86vq1
-    unexpected_keys = value.keys() - {"_type", *(f.name for f, _ in constructor_args)}
-    # § one hy1a8pc0m.a@sh9hq
+    # § hy1a8pc0m@4dmws
+    known = {"_type", *(f.name for f, _ in constructor_args)}
+    # § one hy1a8pc0m.c@vckj7
+    unexpected_keys = [str(k) for k in value if k not in known]
+    # § one hy1a8pc0m.a@7cn2z
     if unexpected_keys and not ignore_unexpected:
-        # § n5qb359q3.d@j99cc
+        # § n5qb359q3.d@w5a9j
         raise UnexpectedKeysException(
-            f'unexpected key(s) "{", ".join(map(str, unexpected_keys))}" detected for type {clazz} at {path_to_str(path)}'
+            f'unexpected key(s) "{", ".join(unexpected_keys)}" detected for type {clazz} at {path_to_str(path)}'
         )
     # § end hy1a8pc0m
 
-    # § one g7fzegeny@bwrn7
+    # A kind declared after the children rules the class out before they are read.
+    # § one hy1a8pc0m.d@bhpx3
+    given.sort(key=lambda field: isinstance(field[1], (dict, list, tuple)))
+    for name, val, ftype, fpath in given:
+        # § one ky5cfc0qb@m2tf1
+        fs[name] = __parse(val, ftype, fpath, strict, ignore_unexpected)
+
+    # § one g7fzegeny@raxg5
     return clazz(**fs)
 
 
@@ -873,38 +955,38 @@ def _parse_union(
     candidates = [m for m in members if m is not NoneType]
 
     ignore_flags = (False, True) if ignore_unexpected else (False,)
-    # § one q7872nfx3.d@8kaq1
+    # § one q7872nfx3.d@w0761
     for ignore_flag in ignore_flags:
         failures = []
-        # § one q7872nfx3@krpjb
+        # § one q7872nfx3@gkk2z
         for parse_candidate in candidates:
-            # § one q7872nfx3.c@cw0wt
+            # § one q7872nfx3.c@rm5gb
             if parse_candidate is bool and str in members and isinstance(value, str):
                 continue
-            # § one svmphfmwn.a@9jt1e, jkkcpx44y@n4xhh
+            # § one svmphfmwn.a@xnn3z, jkkcpx44y@vwmen
             try:
                 return __parse(value, parse_candidate, path, strict, ignore_flag)
             except _REFUSALS as e:
-                # § q7872nfx3.g@9h2ja
+                # § q7872nfx3.g@9y7qz
                 failures += [str(e)]
 
     if has_none and value is None:
-        # § q7872nfx3.b@ewcq5
+        # § q7872nfx3.b@hxzba
         return None
 
     expected = f"expected one of {', '.join(map(str, args))}"
     wrong_type = f" at {path_to_str(path)}, got {_given_type(value)}"
-    # § q7872nfx3.f@pab78
+    # § q7872nfx3.f@gpgxz
     reasons = [f for f in failures if not f.endswith(wrong_type)]
     if reasons and value is not None:
         listed = "\n- ".join(reasons)
-        # § one n5qb359q3.b@d1mn3
+        # § one n5qb359q3.b@00fgh
         raise TypeConfigException(
             f"{expected} at {path_to_str(path)}, failed members:\n- {listed}"
         )
     # § end q7872nfx3.f
 
-    # § one q7872nfx3.e@3asjs
+    # § one q7872nfx3.e@a6gk7
     raise TypeConfigException(f"{expected}{wrong_type}")
 
 
@@ -946,9 +1028,9 @@ def _parse_enum(value: Any, clazz: type, path: str, strict: bool):
             number = _listed_number(value, [m.value for m in clazz])
             if number is not value:
                 return clazz(number)
-        # § bbeczeamd.c@vdytw
+        # § bbeczeamd.c@jythj
         named = {
-            m.name: m
+            m._name_: m
             for name, m in clazz.__members__.items()
             if name.casefold() == value.casefold()
         }
@@ -1068,20 +1150,43 @@ def _parse_written(value: Any, clazz: type, path: str):
         )
 
 
+def _is_held(value: Any, clazz: type) -> bool:
+    """Whether the value already is an instance of a class that no text spells."""
+    # § bca5y78ez.a@3nmsj
+    if type(value) in _VALUE_CLASSES or isinstance(value, dict):
+        # Python counts a text as a Hashable, and every value as an object.
+        return type(value) is clazz
+    try:
+        return isinstance(value, clazz)
+    except TypeError:
+        # A protocol without @runtime_checkable.
+        return clazz in type(value).__mro__
+
+
 def _parse_interface(
     value: Any, clazz: type, path: str, strict: bool, ignore_unexpected: bool
 ):
-    # § one cw5wwagxy.a@z4d67
-    if not isinstance(value, dict):
-        return __parse_type(value, clazz, path, False)
+    # § one bca5y78ez@nmb7s
+    if _is_held(value, clazz):
+        return value
+    if clazz is object:
+        # § bca5y78ez.c@t3w9k
+        return __parse_type(
+            value, clazz, path, False, ": declare `Any` to take any value"
+        )
     levels = _dataclass_children(clazz)
+    # § one cw5wwagxy.f@ea9hg
+    if not isinstance(value, dict):
+        # § one bca5y78ez.b@abn30
+        hint = "" if any(levels) else _UNREAD
+        return __parse_type(value, clazz, path, False, hint)
     subtype = value.get("_type", None)
-    # § one gvq8v43gc.c@vqbm0
+    # § one gvq8v43gc.c@03b77
     if subtype is not None and subtype != "":
-        # § gvq8v43gc@9tscw
+        # § gvq8v43gc@f2vd3
         levels = [[c for c in level if _is_named(c, subtype)] for level in levels]
         if not any(levels):
-            # § gvq8v43gc.b@7m3ed
+            # § gvq8v43gc.b@67mef
             raise TypeConfigException(
                 f"expected type {clazz} at {path_to_str(path)}, no subclass is named {subtype!r}"
             )
@@ -1089,11 +1194,11 @@ def _parse_interface(
     ignore_flags = (False, True) if ignore_unexpected else (False,)
     child_failures = {}
     child_successes = []
-    # § one cw5wwagxy.b@f1130
+    # § one cw5wwagxy.b@0da5a
     for ignore_flag, level in product(ignore_flags, levels):
-        # § one cw5wwagxy@skc1q
+        # § one cw5wwagxy@nrpxb
         for child_clazz in level:
-            # § one cw5wwagxy.d@nezfn, svmphfmwn.a@tx04w, jkkcpx44y@4jpf9
+            # § one cw5wwagxy.d@1w5hj, svmphfmwn.a@grv33, jkkcpx44y@e1rkm
             try:
                 child_successes.append(
                     (
@@ -1103,37 +1208,37 @@ def _parse_interface(
                 )
             except _REFUSALS as e:
                 child_failures[child_clazz] = e
-        # § one cw5wwagxy.e@cwxz3
+        # § one cw5wwagxy.e@4nvsn
         if child_successes:
             break
 
     if len(child_successes) == 1:
-        # § cw5wwagxy@3gaa1
+        # § cw5wwagxy@16f4r
         return child_successes[0][1]
     elif len(child_successes) > 1:
-        # § svmphfmwn@58j33
+        # § svmphfmwn@16az1
         matching_classes = "\n- ".join(x[0].__name__ for x in child_successes)
-        # § one n5qb359q3.e@zh2tc
+        # § one n5qb359q3.e@r7vzn
         raise AmbiguousSubclassException(
             f"""multiple subtypes of {clazz} matched at {path_to_str(path)}, use '_type' to disambiguate:\n- {matching_classes}"""
         )
 
     # no need to check length; false if empty
     if child_failures:
-        # § cw5wwagxy.c@fpvtj
+        # § cw5wwagxy.c@2es5v
         failures = "\n- ".join(map(str, child_failures.values()))
-        # § one n5qb359q3.b@1q7pk
+        # § one n5qb359q3.b@nhejm
         raise TypeConfigException(
             f"expected type {clazz} at {path_to_str(path)}, failed subclasses:\n- {failures}"
         )
 
-    # § one n5qb359q3@99az3
-    return __parse_type(value, clazz, path, False)
+    # § one n5qb359q3@waxax
+    return __parse_type(value, clazz, path, False, _UNREAD)
 
 
 # silcrow:functional
 def _reads_back(text: str, tree: object) -> bool:
-    # § vrzeva34k@k6s9b
+    # § vrzeva34k@dpm41
     try:
         return _parse_hocon(text) == tree
     except (ParseException, pyparsing.ParseBaseException, *_HOCON_ERRORS):
@@ -1141,7 +1246,7 @@ def _reads_back(text: str, tree: object) -> bool:
 
 
 def _absent_is_none(f: dataclasses.Field, ftype: Any) -> bool:
-    # § csmn0mg07.a@b6v6s
+    # § csmn0mg07.a@fxt41
     if f.default_factory is not MISSING:
         return f.default_factory() is None
     if f.default is not MISSING:
@@ -1150,7 +1255,13 @@ def _absent_is_none(f: dataclasses.Field, ftype: Any) -> bool:
 
 
 def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
-    # § zhqjzbth0@wxwv2
+    # § zhqjzbth0@53y3e
+    # A member may also be a path, whose own `name` hides the one of the member.
+    if isinstance(value, Enum):
+        # § kphmn82k8.c@mt85y
+        by_value = _loads_as(value._value_, value, strict=True)
+        return __generate(value._value_ if by_value else value._name_, path, out)
+
     if is_dataclass(value) and not isinstance(value, type):
         return _generate_dataclass(value, path, out, kinds)
 
@@ -1163,26 +1274,21 @@ def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
             for i, e in enumerate(value)
         ]
 
-    # § kphmn82k8@hajxp
+    # § kphmn82k8@tjjv3
     if isinstance(value, (PurePath, UUID)):
-        # § kphmn82k8.e@adyet
+        # § kphmn82k8.e@4cxkv
         return str(value)
 
-    if isinstance(value, Enum):
-        # § kphmn82k8.c@rv6rc
-        by_value = _loads_as(value.value, value, strict=True)
-        return __generate(value.value if by_value else value.name, path, out)
-
-    # § one kphmn82k8.a@3akx0
+    # § one kphmn82k8.a@6mvvm
     if isinstance(value, (date, time)):
         return value.isoformat()
 
     if isinstance(value, bytes):
-        # § kphmn82k8.d@4ank0
+        # § kphmn82k8.d@xbwn9
         try:
             return value.decode("utf-8")
         except UnicodeDecodeError as e:
-            # § vrzeva34k.c@qyqsd
+            # § vrzeva34k.c@xrjzb
             raise ParseException(
                 f"bytes that are not UTF-8 text at {path_to_str(path)}"
             ) from e
@@ -1191,14 +1297,14 @@ def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
         return _relativedelta_iso(value, path)
 
     if isinstance(value, timedelta):
-        # § kphmn82k8.b@88x0p
+        # § kphmn82k8.b@nvj7a
         return duration_isoformat(value)
     # § end kphmn82k8
 
     if value is None and out in ("toml", "properties"):
-        # § vrzeva34k.a@v0h2s
+        # § vrzeva34k.a@b8vqs
         kind = "list items" if path.endswith("[]") else "dict values"
-        # § one vrzeva34k.j@k3dd1
+        # § one vrzeva34k.j@8xxh5
         raise ParseException(f"{out} cannot encode null {kind} at {path_to_str(path)}")
 
     if isinstance(value, set) and out == "yaml":
@@ -1206,12 +1312,12 @@ def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
         try:
             safe_dump(value)
         except YAMLError as e:
-            # § vrzeva34k.f@6xbg5
+            # § vrzeva34k.f@7ktk6
             raise ParseException(
                 f"YAML cannot hold an item of the set at {path_to_str(path)}: {e}"
             ) from e
 
-    # § one vrzeva34k.f@nv1at
+    # § one vrzeva34k.f@804tj
     if value is None or isinstance(value, (bool, _OWN_TYPES.get(out, bool))):
         return value
 
@@ -1225,14 +1331,14 @@ def __generate(value: object, path: str, out: str, kinds: Sequence[Any] = ()):
     if isinstance(value, float):
         return float(value)
 
-    # § one vrzeva34k.f@dhrjv
+    # § one vrzeva34k.f@4mqt7
     raise ParseException(f"cannot dump {type(value)} at {path_to_str(path)}")
 
 
 def _generate_dataclass(value: object, path: str, out: str, kinds: Sequence[Any]):
     tree = {}
     name = _type_name(type(value), kinds)
-    # § one hryhec8mm.c@fpq05
+    # § one hryhec8mm.c@fpq05, zhqjzbth0.c@yn02x
     if name is not None and not _has_type_field(type(value)):
         tree["_type"] = name
     hints = _type_hints(type(value))
@@ -1253,20 +1359,20 @@ def _generate_mapping(value: dict, path: str, out: str, kinds: Sequence[Any]):
     tree = {}
     texts = set()
     for k, v in value.items():
-        # § one kphmn82k8.f@v9zv2
+        # § one kphmn82k8.f@cc6a5
         text = _key_text(k, path)
         if text in texts:
-            # § vrzeva34k.e@0chja
+            # § vrzeva34k.e@4j654
             raise ParseException(
                 f"two keys have the text form {text!r} at {path_to_str(path)}"
             )
         if out == "properties" and "." in text:
-            # § vrzeva34k.b@3fm3y
+            # § vrzeva34k.b@rbr4h
             raise ParseException(
                 f"properties cannot encode dict keys that contain '.', got {text!r} at {path_to_str(path)}"
             )
         texts.add(text)
-        # § one kphmn82k8.g@xbzp0
+        # § one kphmn82k8.g@99dea
         key = k if out == "yaml" and type(k) in _YAML_KEYS else text
         tree[key] = __generate(v, f"{path}.{text}", out, _item_kinds(kinds, None))
     return tree
@@ -1293,7 +1399,7 @@ def _leaf_place(keys: tuple) -> str:
 
 
 def __to_hocon(value: object) -> str:
-    # § zhqjzbth0.a@dq2rk
+    # § zhqjzbth0.a@dtp4w
     try:
         text = HOCONConverter.to_hocon(ConfigFactory.from_dict(value))
         # A load reads a Decimal as a float.
@@ -1333,23 +1439,33 @@ def _property(keys: tuple, leaf: Any) -> str:
     return f"{'.'.join(map(str, keys))} = {text}\n"
 
 
+def _property_tree(keys: tuple, leaf: Any) -> Any:
+    tree = _indexed(leaf)
+    for key in reversed(keys):
+        tree = {str(key): tree}
+    return tree
+
+
 def __to_properties(value: object) -> str:
     leaves = [] if value == {} else list(_leaves(value))
-    text = "".join(_property(keys, leaf) for keys, leaf in leaves)
-    # § one vrzeva34k.b@4h04p
-    if _reads_back(text, _indexed(value)):
-        return text
-    place = ()
-    for keys, leaf in leaves:
-        tree = _indexed(leaf)
-        for key in reversed(keys):
-            tree = {str(key): tree}
-        if not _reads_back(_property(keys, leaf), tree):
-            place = keys
-            break
-    raise ParseException(
-        f"properties cannot encode a key or a value that would not read back the same at {_leaf_place(place)}"
-    )
+    # pyhocon takes a time that grows with the square of the number of lines.
+    for start in range(0, len(leaves), 50):
+        part = leaves[start : start + 50]
+        text = "".join(_property(*line) for line in part)
+        # § one vrzeva34k.b@x75vs
+        if not _reads_back(text, _layer([_property_tree(*line) for line in part])):
+            place = next(
+                (
+                    k
+                    for k, v in part
+                    if not _reads_back(_property(k, v), _property_tree(k, v))
+                ),
+                (),
+            )
+            raise ParseException(
+                f"properties cannot encode a key or a value that would not read back the same at {_leaf_place(place)}"
+            )
+    return "".join(_property(*line) for line in leaves)
 
 
 def _shape(value: Any) -> str:
@@ -1477,20 +1593,28 @@ def __names_parse(names: list[tuple[str, str, str, int]]):
     # In this order, the name that opens a list comes before the others of that list.
     for name, v, label, rank in sorted(names, key=lambda x: _env_sort_key(x[0])):
         if name.endswith("_"):
-            # § gs5et5wak@e0ys2
+            # § gs5et5wak@bxayp
             try:
-                # § one gs5et5wak.a@pnq1r
+                # § one gs5et5wak.a@xcx2j
                 v = _parse_hocon(v)
             except (ParseException, pyparsing.ParseBaseException, *_HOCON_ERRORS) as e:
-                # § gs5et5wak.b@c4b46
+                # § gs5et5wak.b@c8w7y
+                reason = str(e)
+                # § gs5et5wak.c@ymzr8
+                if isinstance(e, pyparsing.ParseBaseException):
+                    reason = _syntax_place(e)
+                elif isinstance(e, ConfigWrongTypeException):
+                    reason = "values that do not combine"
+                # § end gs5et5wak.c
+                # The cause would print the text in a traceback.
                 raise ParseException(
-                    f"{label} ends with `{label[-1]}` and expects a nested config, got: {e}"
-                ) from e
+                    f"{label} ends with `{label[-1]}` and expects a nested config, got: {reason}"
+                ) from None
             name = name[:-1]
 
         # The added underscores make three in a row of an empty first or last part too.
         if "___" in f"__{name}_":
-            # § xpr80p7gs.b@yrrcb
+            # § xpr80p7gs.b@8s70g
             raise ParseException(f"{label} has an empty key")
 
         path = _name_path(name, label, rank, lists, replaced)
@@ -1499,15 +1623,15 @@ def __names_parse(names: list[tuple[str, str, str, int]]):
         for opened in _list_paths(v, path):
             lists[opened] = max(rank, lists.get(opened, -1))
         # Of two names with one rank, the one that goes on inside the other counts.
-        # § one qwqkb130c.a@aznfm
+        # § one qwqkb130c.a@ty87j
         place = (rank, len(path), path)
         if place in entries:
-            # § qwqkb130c.b@dvxce
+            # § qwqkb130c.b@87e4r
             raise ParseException(f"{entries[place][1]} and {label} give the same key")
         entries[place] = (v, label)
 
     given = [({}, "")]
-    # § one qwqkb130c@rpat1
+    # § one qwqkb130c@sjr3z
     for place in sorted(entries, key=lambda place: place[:2]):
         v, label = entries[place]
         for key in reversed(place[-1]):

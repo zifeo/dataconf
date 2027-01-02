@@ -36,7 +36,7 @@ The rules named below are those of `silcrow agent adopt`:
 
 | Gap | Rule | Change |
 | --- | --- | --- |
-| Extending or reading a chain changed the chain it came from | promise | `Multi.on` copies every source. A later source that cannot be copied now fails, as a first one did. Tests: `test_extending_a_chain_leaves_it_unchanged`, `test_changing_a_result_leaves_the_chain_unchanged` |
+| Extending or reading a chain changed the chain it came from | promise | `Multi.on` copies every source. An object that Python cannot copy is shared, see the corrections below. Tests: `test_extending_a_chain_leaves_it_unchanged`, `test_changing_a_result_leaves_the_chain_unchanged` |
 | A misspelled option was ignored | explicit | `Multi._next` raises `TypeError` with the name. Test: `test_unknown_option` |
 | Replacement by a list, a scalar or a null, and the reach of an option set late | test | `test_later_source_replaces`, `test_last_option_holds_for_the_whole_chain` |
 | The README did not say which source wins, nor how far strict mode reaches, and its example missed a field | reference | README, sections "API" and "Parse env vars", and the chain example |
@@ -253,6 +253,26 @@ The laws were judged a last time, on the revised tree, and the last question was
 | A `T` alone and the second form of ISO 8601 durations, `Infinity` in JSON output, the encoding of what the command prints, an exception of dataconf raised by a class, the HOCON path `labels."a.b"` | narrow | The laws, their prose or the README say what is supported |
 | Laws whose deciding code had no marker | none, placement only | `_default_tree`, `_item_kinds`, `_tree` and the `push` trigger of `tests.yml` have one |
 
+### Corrections before 5.0.0
+
+Two audits of the code, one for bugs and one for soundness, led to these.
+
+| Found | Rule | Change |
+| --- | --- | --- |
+| Loads of HOCON in several threads refused good text, and a refused text left a setting of pyparsing changed for the whole process | promise, the reuse of a chain | `_pyhocon_parse`, the one place that calls the parser of pyhocon, holds a lock and puts the setting back. Tests: `test_reading_hocon_leaves_pyparsing_as_it_was`, `test_hocon_in_several_threads`, `test_load_inside_a_load` |
+| A tree of objects was read once per candidate class at each level, and the order of unexpected keys changed from run to run | explicit | `_parse_dataclass` checks the keys of an object, then its plain values, before it reads what is nested. Tests: `test_tree_is_read_once`, `test_keys_are_checked_before_values` |
+| A YAML key given twice lost its first value | explicit, as TOML does | `_YamlLoader`. Tests: `test_yaml_key_given_twice`, `test_yaml_merge_keys`, `test_yaml_keys_that_are_no_plain_value` |
+| A nested config that does not parse printed the grammar of pyparsing, and its own text | promise, the place of a failure | `__names_parse` gives the line and the character, in the message and in the traceback. Test: `test_bad_nested_config_keeps_its_text_out` |
+| A byte order mark was refused, except in YAML | align | `_decode`. Test: `test_byte_order_mark` |
+| A `relativedelta` too large raised `OverflowError` in a dump | align | `_relativedelta_iso`. Test: `test_value_without_text_form` |
+| The annotation of `dict` could not be read, and `timeout` excluded `0.5` | promise | `main.dict`, `Multi.dict` and `Multi.url`. Test: `test_annotations_resolve` |
+| A class defined again was ambiguous with itself | promise | `_is_replaced` looks at what the module holds under the name. Two classes made by a function stay ambiguous. Test: `test_class_defined_again_replaces_the_former` |
+| A `Decimal` or a logger was refused as no instance of its own class, and an object in a Python dict that Python cannot copy raised a `TypeError` | promise, a value that fits | `_is_held` and `_copied`. Law on [unread classes](decisions/values/unread-classes.md). Tests: `test_instance_of_a_class_without_text`, `test_text_for_a_class_without_text` |
+| A field declared `object` let `_type` build any dataclass of the process | explicit | `_parse_interface` refuses it and points to `Any`. Test: `test_object_points_to_any` |
+| Properties output took 2.3 s for 800 entries | none, speed | `__to_properties` checks 50 lines at a time, and takes 0.35 s. 700 random dumps give the same text and the same refusals as before. Test: `test_properties_of_many_entries` |
+| An enum member that is also a path was written as `E.A` | promise, the round trip of issue #54 | `__generate` looks at the enum first, and takes the name that no base class hides. Test: `test_enum_member_of_another_type` |
+| An enum member that is also a tuple was refused as a default and in a Python dict | released | `_default_tree` and `_tree` look at the enum first. Test: `test_enum_member_that_is_a_tuple` |
+
 ## Removed
 
 | Candidate | Where its content went |
@@ -288,7 +308,7 @@ The laws were judged a last time, on the revised tree, and the last question was
 | Optional types | Clauses of the law on unions |
 | `_type` as an expected key | The law on unexpected keys |
 | The alphabetical order of subclasses | Out, it only orders messages |
-| Two classes of one name in one module | Out of the laws. An interface refuses them as ambiguous, and a union takes the first. Prose of [dumping](decisions/dumping.md) |
+| Two classes of one name in one module | Out of the laws. An interface refuses them as ambiguous, unless the module holds one of them under that name, which a clause now says. A union takes the first. Prose of [dumping](decisions/dumping.md) |
 | `[]` for a list item in a path | Prose of [errors](decisions/errors.md) |
 | The line and character of a HOCON syntax error | Row on the position in a text |
 | The exceptions of Python for access failures | The law on unreadable sources |
@@ -314,6 +334,12 @@ No draft is left, and no question for the owner.
 - **`__version__`.** The marker is on its import in `dataconf/__init__.py`, and its pin skips the number, which each release changes. The equality with the metadata is held by `test_version_attribute`, and by the `extra-files` entry of `release-please-config.json`, which no marker can carry since JSON has no comments. Reading the number from the metadata would put the decision in one line of code.
 - **Shared defaults.** A change to a result can still show in the next load, as in 4.0.1, through a plain default of a section that is left out, `f: Frozen = Frozen([1])`. The class builds itself there and hands out the same object, and a copy would fail on one that cannot be copied.
 - **Quotes inside a HOCON key.** pyhocon cuts the key `"a\"b"` at its quote and `"""a.b"""` at its dot, and refuses the path `labels."a.b"`, as in 4.0.1. JSON text holds such keys whole. The fix belongs in pyhocon.
+- **HOCON text joined to a word that pyhocon reads.** `3d-model` loads as `relativedelta(days=+3)-model`, `true story` as `Truestory`, and `"http://x?debug="${debug}` ends in `True`, as in 4.0.1. The source text is gone when dataconf sees the value. The README asks for quotes, which do not help the reference. The fix belongs in `format_str` of pyhocon.
+- **Speed of HOCON.** pyhocon takes a time that grows with the square of the entries of an object: 800 flat keys load in 1.5 s, and their HOCON output takes 0.4 s, most of it in the same check.
+- **YAML aliases and texts that include themselves.** 304 bytes of nested aliases take 5 s, and `a: &a [*a]` or a HOCON file that includes itself raises a `RecursionError`, as in 4.0.1.
+- **A fork during a load.** A process forked while another thread reads HOCON starts with the lock held, and its first HOCON load waits forever. Python itself warns against such a fork.
+- **An include from the same process.** A HOCON text that includes a URL served by the process that loads it waits forever, if the handler of that URL loads HOCON in another thread, since the load holds the lock. 4.0.1 answers.
+- **A key that combines members of a `Flag`.** A dump writes it as `R|W`, which no load reads back. 4.0.1 failed in the dump.
 - **An untyped tuple or mapping beside a typed one.** `Tuple \| dict[str, int]`, with the bare `typing.Tuple`, refuses an object that 4.0.1 gave to the second member, since `test_missing_type` asks an untyped tuple to refuse an empty object.
 - **Files no pin reads.** `py.typed` is empty, and the return types of the loading functions are signatures. The marker is on `parse`, the function they all end in, and `test_types_are_shipped` holds the others.
 - **Kind and place of a refusal.** The markers are on `__parse_type`, the shared refusal, and on `path_to_str`, the shared form of a path. The branches with a message of their own, for an enum, a literal, a union, an interface, an annotation, a missing field, an unexpected key, the length of a tuple, a missing type or a text that does not parse, raise under the laws of their own subject. Holding the law on places there would take a marker on every `raise` of `__parse`.

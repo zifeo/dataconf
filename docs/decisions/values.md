@@ -2,7 +2,7 @@
 
 A config format has few types. HOCON and JSON know text, numbers, booleans, null, lists and objects, TOML and YAML add dates, and the environment has text alone. A dataclass declares many more: dates, durations, paths, enums, tuples. Each value must therefore be read as its declared type, and each reading is a chance to guess wrong.
 
-dataconf converts a value where its text has one meaning for the declared type, and refuses it elsewhere, as [promises](promises.md) asks. How a dataclass is filled is in [dataclasses](dataclasses.md), how one type is chosen among several is in [alternatives](alternatives.md), and what a refusal says is in [errors](errors.md).
+dataconf converts a value where its text has one meaning for the declared type, and refuses it elsewhere, as [promises](promises.md) asks. See [dataclasses](dataclasses.md) for how a class is filled, [alternatives](alternatives.md) for choosing among types, [errors](errors.md) for what a refusal says, and [unread classes](values/unread-classes.md) for objects that no text spells.
 
 ## Numbers and strict mode
 

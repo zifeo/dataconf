@@ -56,7 +56,7 @@ A collection without the types of its items is a mistake of the class, which no 
 
 **§ <a id="cw5wwagxy">cw5wwagxy</a> A plain class used as a type is an interface: the load reads an object as the one of its dataclass subclasses, direct or not, that the object fits.**
 
-- (a) If the value is neither an object nor a dataclass instance of the interface, then the interface refuses it.
+- (a) ~~If the value is neither an object nor a dataclass instance of the interface, then the interface refuses it.~~
 
 - (b) Where the caller sets `ignore_unexpected`, an interface first looks for the subclasses that the object fits with no key dropped, and drops unexpected keys only if it finds none.
 
@@ -66,11 +66,19 @@ A collection without the types of its items is a mistake of the class, which no 
 
 - (e) An interface tries its direct subclasses, then the subclasses of those and so on, and stops at the first level where one fits.
 
+- (f) If the value is neither an object nor an instance of the interface, then the interface refuses it.
+
+- (g) When the module of a subclass holds another definition of it under the same name, that definition replaces it among the subclasses.
+
 The README declares `people` and `zone` with the same `AbstractBaseClass` and gets a `Person` and a `Zone`. The idea comes from Scala, where a configuration library reads a family of classes through their common trait. Pull request #10 brought it with classes nested in one another, and its review preferred "simple inheritance". The reason given there is that an interface can have many subclasses, and finding them is nicer for the user than "a long union list". Python only knows the subclasses whose modules the program has imported.
 
 The object itself tells the subclasses apart, by its keys and by the types of its values. Issue #19 asked that two subclasses may share a field name, and `test_name_conflict_19` holds it: both have `file_path`, and `engine` or `sep` decides. `test_traits_string_impl` and `test_traits_int_impl` hold the simple cases. A text that is no date rules out a subclass that wants a date, as it rules out a member of a union.
 
 A subclass of a subclass belongs to the family for Python, and for a dump, which writes its name. The load found the direct ones alone, and refused what the dump had written. A class and its own subclass often fit the same object, since the second only adds fields with a default. Trying the nearest level first keeps the class that such an object always gave, and asks for no `_type` (`test_subclass_of_a_subclass`).
+
+Clause (f) took the place of (a), which refused an instance that is no dataclass. An interface is a plain class, and whether it has a dataclass below depends on the modules the program has imported. An instance of it has the declared type either way, as [unread classes](values/unread-classes.md) says of any class.
+
+Running a notebook cell again, reloading a module and `slots=True` all make a class a second time, and Python lists the former one until it is collected. Both fitted the same object, and `_type` could not tell them apart. The definition that the module holds is the one the program means, and a subclass of a former definition still counts while nothing replaces it. Two classes that a function makes under one name are both alive, and no module holds them, so the object stays ambiguous: losing one of them in silence would be worse than the refusal (`test_class_defined_again_replaces_the_former`, `test_slots_subclass_is_one_subclass`).
 
 A key can only decide if it is not dropped first, so an interface follows unions when unexpected keys are ignored.
 

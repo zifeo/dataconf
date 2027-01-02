@@ -26,7 +26,9 @@ Issue #54 states the expectation as a test: dump an instance, load the file with
 
 - (b) `dump` writes the file in UTF-8 with plain line feeds, whatever the locale or the system of the machine.
 
-The conditions name what the text cannot carry. A choice between classes is an interface, or a union whose members are dataclasses, and the law below writes which one it is. Any other union, or `Any`, leaves the choice of the type to the load, which makes it again by the rules of [alternatives.md](alternatives.md): the text `P1D` written for a duration is text again under `str | timedelta`. A class that turns its arguments into something else, in `__post_init__` or through an `InitVar`, no longer holds what the config said. A field declared `Base` with a default `Sub()` holds another type than its own: its dump loads as a `Base`, or is refused for the fields that `Sub` adds. No load returns an empty key. Every other key comes back, with its dots and its signs, as the type its mapping declares (`test_keys_load_back`, `test_key_with_a_sign_loads_back`).
+- (c) The promise covers fields whose type a load reads from text, and choices between classes that declare no field named `_type`.
+
+The conditions name what the text cannot carry. A choice between classes is an interface, or a union whose members are dataclasses, and the law below writes which one it is. Any other union, or `Any`, leaves the choice of the type to the load, which makes it again by the rules of [alternatives.md](alternatives.md): the text `P1D` written for a duration is text again under `str | timedelta`. A class that turns its arguments into something else, in `__post_init__` or through an `InitVar`, no longer holds what the config said. A field declared `Base` with a default `Sub()` holds another type than its own: its dump loads as a `Base`, or is refused for the fields that `Sub` adds. A `Decimal` is written as a number, which its field does not read. Where a class declares a field named `_type`, the key holds the data of that field, and the text has no place left for the name of the class. No load returns an empty key. Every other key comes back, with its dots and its signs, as the type its mapping declares (`test_keys_load_back`, `test_key_with_a_sign_loads_back`).
 
 HOCON reads most text back, and some it does not. An unquoted key `a.b` becomes two levels, which is why `test_dotted_dict_keys_dump` asks only that the key stays whole in the output. The same reader drops an empty string from a list, keeps the escape of a control character as plain characters, and reads `inf` as text. JSON writes all of these without loss, and the HOCON loader reads JSON text too. Always writing JSON would be simpler, and it lost: the caller who asks for HOCON wants the lighter syntax wherever it is safe.
 
@@ -78,13 +80,13 @@ Pull request #270 chose ISO 8601 for `relativedelta`, so that it "reloads", and 
 
 ISO 8601 writes an offset in hours and minutes. Time zones had seconds too before they were unified, and Python writes them, as `+00:09:21` for Paris in 1800, in a form that no `datetime` field loads.
 
-Only YAML has a set, and no field type loads one. PyYAML writes its items in YAML's own forms, a day as `2000-01-01` without quotes and bytes as `!!binary`.
+Only YAML has a set, and a field declared `set` or `Any` takes one as it is, without a check of its items. PyYAML writes its items in YAML's own forms, a day as `2000-01-01` without quotes and bytes as `!!binary`.
 
 A key `1` stays the number `1` in YAML, since other programs read the file too. JSON, TOML, HOCON and properties have only text keys. Python's `str` gives most keys a text that loads back. An enum member would be `E.X`, which names no member, so its key is its value, or its name where the text of the value would load as another member. A duration is ISO 8601 text and bytes are UTF-8 text, as they are for a value.
 
 A duration keeps its length, not its spelling: twenty-five hours and one day plus one hour are the same duration.
 
-A load looks for the name of a member before a value, as [values.md](values.md) says. A member `A` whose value is `"B"`, in an enum that also has a member `B`, would therefore come back as `B`, and a member whose value is a tuple would not come back at all. Its name always does.
+A load looks for the name of a member before a value, as [values.md](values.md) says. A member `A` whose value is `"B"`, in an enum that also has a member `B`, would therefore come back as `B`, and a member whose value is a tuple would not come back at all. Its name always does. A member may also be a path or a tuple, as in `class Root(PurePosixPath, Enum)`, and it is written as a member all the same (`test_enum_member_of_another_type`).
 
 ## Properties
 
@@ -117,6 +119,8 @@ dataconf reads properties text through HOCON, where a bare `1` is a number. Quot
 - (j) The refusal names the path of the key or the value, and for a text that UTF-8 cannot encode its position in the output.
 
 Pull request #270 states the principle for a list in TOML: the dump "raises if a list contains `None` instead of silently dropping items". Pull request #273 extended it to null mapping values, which "raise instead of dropping", and to properties. `test_dump_list_none_raises`, `test_toml_none_dict_value_raises` and `test_properties_quotes_and_empty_list` hold the nulls, and `test_dotted_dict_keys_dump` the key with a dot. In a list, a dropped null would also move every item after it. HOCON, JSON and YAML have a null and keep it, as `test_yaml_keeps_list_null` shows.
+
+The check of properties output reads the text back in parts, since pyhocon takes a time that grows with the square of the number of lines.
 
 A refused instance may hold hundreds of values, so the refusal says which one is at fault, with the paths of [errors.md](errors.md) (`test_refusal_names_the_place`).
 

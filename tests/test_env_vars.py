@@ -1,4 +1,5 @@
 import os
+import traceback
 from dataclasses import dataclass
 from typing import Any
 
@@ -314,6 +315,17 @@ class TestEnvVars:
 
         with pytest.raises(ParseException, match="P_A_ "):
             env_vars_parse("P", {"P_A_": "a = [1]\na.b = 2"})
+
+    def test_bad_nested_config_keeps_its_text_out(self) -> None:
+        for text, message in {
+            "hunter2": "got: parsing failure line 1 character 8$",
+            "a = 1\nhunter2": "got: parsing failure line 2 character 8$",
+            'a = [1] "hunter2"': "got: values that do not combine$",
+            'a = ["hunter2"]\na.b = 1': "P_A_ ",
+        }.items():
+            with pytest.raises(ParseException, match=message) as e:
+                env_vars_parse("P", {"P_A_": text})
+            assert "hunter2" not in "".join(traceback.format_exception(e.value))
 
     def test_nested_config_reads_json(self) -> None:
         env = {"P_A_": '["a", ""]', "P_B_": '{"b": ["a", ""], "c": "\\u00e9"}'}
