@@ -1,13 +1,19 @@
+import inspect
 import os
 import socket
+import threading
+import time
 import urllib
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from typing import get_type_hints
 
+import pyparsing
 import pytest
+from pyhocon import ConfigFactory
 from pytest_httpserver import HTTPServer
 
 import dataconf
@@ -295,8 +301,6 @@ class TestMulti:
             dataconf.dict({"n": 1, "n.m": 2}, EveryNested)
 
     def test_quotes_of_a_parsed_tree(self) -> None:
-        from pyhocon import ConfigFactory
-
         tree = ConfigFactory.parse_string('"a.b" = 1\nl = [{"c.d" = [null]}]')
         expected = {"a.b": 1, "l": [{"c.d": [None]}]}
         assert dataconf.parse(tree, Any) == expected
@@ -344,6 +348,114 @@ class TestMulti:
         with pytest.raises(ParseException, match=r"b: \[1, 2\n +\^"):
             multi.string("a: 1\nb: [1, 2\nc: 3", loader=dataconf.YAML)
 
+    @pytest.mark.parametrize(
+        "text,line",
+        [
+            ("db:\n  host: prod\nname: x\ndb:\n  port: 1", 4),
+            ("m:\n- {a: 1,\n   'a': 2}", 3),
+            ("1: a\n0x1: b", 2),
+            ("1: a\ntrue: b", 2),
+            ("m:\n  <<: {a: 1,\n    a: 2}", 3),
+        ],
+    )
+    def test_yaml_key_given_twice(self, text: str, line: int, tmp_path: Path) -> None:
+        path = tmp_path / "conf.yaml"
+        path.write_text(text)
+        with pytest.raises(ParseException, match=f"key .*\n.* line {line}, "):
+            multi.string(text, loader=dataconf.YAML)
+        with pytest.raises(ParseException, match=rf"conf\.yaml\", line {line}, "):
+            multi.file(path)
+
+    def test_yaml_merge_keys(self) -> None:
+        text = """
+deep: {deeper: {base: &base {a: 1, b: 1}, more: &more {<<: *base, b: 2}}}
+one: {<<: *more, a: 3}
+two: {a: 3, <<: [*more, *base]}
+"""
+        got = dataconf.string(text, Any, loader=dataconf.YAML)
+        assert got["deep"]["deeper"]["more"] == {"a": 1, "b": 2}
+        assert got["one"] == got["two"] == {"a": 3, "b": 2}
+
+    def test_yaml_keys_that_are_no_plain_value(self) -> None:
+        load = multi.string
+        assert load("{=: 1}", loader=dataconf.YAML).on(Any) == {"=": 1}
+        for text in ("? [a]\n: 1", "? !!map a\n: 1", "!x a: 1\n!x a: 2"):
+            with pytest.raises(ParseException):
+                load(text, loader=dataconf.YAML)
+
+    @pytest.mark.parametrize("suffix", list(EVERY_FORMAT))
+    def test_byte_order_mark(
+        self, suffix: str, tmp_path: Path, httpserver: HTTPServer
+    ) -> None:
+        content = EVERY_FORMAT[suffix].encode("utf-8-sig")
+        path = tmp_path / f"conf.{suffix}"
+        path.write_bytes(content)
+        httpserver.expect_request(f"/conf.{suffix}").respond_with_data(content)
+        assert dataconf.file(path, Every) == EVERY
+        assert dataconf.url(httpserver.url_for(f"/conf.{suffix}"), Every) == EVERY
+
+    def test_reading_hocon_leaves_pyparsing_as_it_was(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "part.conf").write_text("a = {")
+        path = tmp_path / "main.conf"
+        path.write_text('include "part.conf"')
+        spaces = " \n"
+        monkeypatch.setattr(pyparsing.ParserElement, "DEFAULT_WHITE_CHARS", spaces)
+        for load in (
+            lambda: multi.string("a = {"),
+            lambda: multi.string("[${NO_SUCH_DATACONF_VAR}]"),
+            lambda: multi.file(path),
+            lambda: dataconf.dumps({"a=b": 1}, out="properties"),
+        ):
+            with pytest.raises(ParseException):
+                load()
+            assert pyparsing.ParserElement.DEFAULT_WHITE_CHARS == spaces
+
+    def test_hocon_in_several_threads(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        parse_string = ConfigFactory.parse_string
+        inside, overlaps, results = [], [], []
+
+        def slow(*args: Any) -> Any:
+            inside.append(1)
+            time.sleep(0.01)
+            overlaps.append(len(inside) > 1)
+            try:
+                return parse_string(*args)
+            finally:
+                inside.pop()
+
+        monkeypatch.setattr(ConfigFactory, "parse_string", slow)
+        text = "a = 1\nb = foo bar"
+        threads = [
+            threading.Thread(target=lambda: results.append(dataconf.string(text, Any)))
+            for _ in range(4)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert results == [{"a": 1, "b": "foo bar"}] * 4
+        assert overlaps == [False] * 4
+
+    def test_load_inside_a_load(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """What a log handler or a signal handler may do."""
+        seen = []
+        monkeypatch.setattr(
+            "pyhocon.config_parser.logger.warn",
+            lambda *_: seen.append(dataconf.string("b = 1\nc = 2", Any)),
+        )
+        text = 'include "no-such-file.conf"\na = 1\nd = 2'
+        assert dataconf.string(text, Any) == {"a": 1, "d": 2}
+        assert seen == [{"b": 1, "c": 2}]
+
+    def test_annotations_resolve(self) -> None:
+        for name in ("env", "dict", "string", "url", "file", "cli"):
+            for function in (getattr(dataconf, name), getattr(type(multi), name)):
+                inspect.signature(function)
+                get_type_hints(function)
+        assert get_type_hints(type(multi).url)["timeout"] is float
+
     def test_non_text_keys_in_tuple(self) -> None:
         assert dataconf.dict(
             {"l": ({1: 2},)}, dict[str, tuple[dict[str, int], ...]]
@@ -389,8 +501,6 @@ class TestMulti:
         assert dataconf.cli(argv, Every) == EVERY
 
     def test_parse_section(self) -> None:
-        from pyhocon import ConfigFactory
-
         tree = ConfigFactory.parse_string("user { n = 1 }\nother = 2")
         assert dataconf.parse(tree["user"], EveryNested) == EveryNested(n=1)
 

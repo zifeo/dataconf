@@ -679,6 +679,17 @@ class TestDump:
                 "v": value if value == {} else {"0": {"a": 1}, "1": {}}
             }
 
+    def test_properties_of_many_entries(self) -> None:
+        value = {"m": {f"k{i}": i for i in range(120)}, "l": [["a"] * 60, {"b": ""}]}
+        text = dumps(value, out="properties")
+        assert text.splitlines()[:2] == ["m.k0 = 0", "m.k1 = 1"]
+        got = loads(text, Any)
+        assert got["m"] == value["m"]
+        assert got["l"]["1"] == {"b": ""}
+        value["m"]["k110"] = math.inf
+        with pytest.raises(ParseException, match=r" at \.m\.k110$"):
+            dumps(value, out="properties")
+
     @pytest.mark.parametrize("value", [{"a=b": 1}, {"v": math.inf}, {"v": "\x01"}])
     def test_properties_refuse_what_does_not_read_back(self, value: Any) -> None:
         with pytest.raises(ParseException):
@@ -710,6 +721,19 @@ class TestDump:
     def test_enum_member(self, out: str, member: Swapped) -> None:
         assert through({"v": member}, dict[str, Swapped], out) == {"v": member}
 
+    @pytest.mark.parametrize("out", FORMATS)
+    def test_enum_member_of_another_type(self, out: str) -> None:
+        class Root(PurePosixPath, Enum):
+            DATA = "/srv/data"
+
+        class Pair(tuple, Enum):
+            ONE = (1, 2)
+
+        for member in (Root.DATA, Pair.ONE):
+            clazz = type(member)
+            assert through({"v": member}, dict[str, clazz], out) == {"v": member}
+            assert through({member: 1}, dict[clazz, int], out) == {member: 1}
+
     def test_enum_member_is_written_by_value(self) -> None:
         assert dumps({"v": Swapped.PLAIN}, out="json") == '{\n  "v": "plain"\n}\n'
 
@@ -721,6 +745,8 @@ class TestDump:
             relativedelta(day=1),
             relativedelta(weekday=MO),
             relativedelta(leapdays=1),
+            relativedelta(days=99999999999999),
+            relativedelta(days=math.nan),
             1j,
         ],
     )

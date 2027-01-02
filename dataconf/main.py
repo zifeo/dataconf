@@ -1,5 +1,4 @@
 import contextlib
-import copy
 import io
 import json
 import os
@@ -12,9 +11,12 @@ from urllib.request import urlopen
 import pyparsing
 import tomli_w
 from pyhocon.config_tree import ConfigTree
+from yaml import SafeLoader
+from yaml import ScalarNode
 from yaml import YAMLError
+from yaml import load as yaml_load
 from yaml import safe_dump
-from yaml import safe_load
+from yaml.constructor import ConstructorError
 
 from dataconf import utils
 from dataconf.exceptions import ParseException
@@ -63,27 +65,55 @@ def _loader_for(loader, path: str = ""):
 
 
 def _decode(data: bytes) -> str:
-    # § hzfwt46w3@h3gwd
+    # § hzfwt46w3@bfnkd
     try:
-        return data.decode("utf-8")
+        # § one hzfwt46w3.a@jww1e
+        return data.decode("utf-8-sig")
     except UnicodeDecodeError as e:
-        # § yk3gh9k5v.c@mpm33
+        # § yk3gh9k5v.c@frvr4
         raise ParseException(str(e)) from e
 
 
 def _hocon_parse(s: str, basedir: str | None):
-    # § yk3gh9k5v@gwab1
+    # § yk3gh9k5v@6yjsa
     try:
-        # § one rmpjdhqng.a@ea3nd
+        # § one rmpjdhqng.a@m3kv2
         return utils._parse_hocon(s, basedir)
     except pyparsing.ParseBaseException as e:
-        # § one ky5cfc0qb.b@yzhf9
-        place = f'line {e.lineno} character {e.col}, got "{e.line}"'
-        # § one yk3gh9k5v.a@tf335
-        raise ParseException(f"parsing failure {place}") from e
+        # § one yk3gh9k5v.a@5vk3f
+        raise ParseException(f'{utils._syntax_place(e)}, got "{e.line}"') from e
     except utils._HOCON_ERRORS as e:
-        # § yk3gh9k5v.b@v05t2
+        # § yk3gh9k5v.b@7xn0q
         raise ParseException(str(e)) from e
+
+
+class _YamlLoader(SafeLoader):
+    # Composing comes first: construction puts the keys of a merge beside the others.
+    def compose_mapping_node(self, anchor):
+        # § thwrdfth0@w42nc
+        node = super().compose_mapping_node(anchor)
+        keys = set()
+        for key, _ in node.value:
+            # § one thwrdfth0.b@9ehc0
+            if key.tag == "tag:yaml.org,2002:merge":
+                continue
+            # No list and no mapping can be a key, which PyYAML says itself.
+            if not isinstance(key, ScalarNode):
+                continue
+            # § thwrdfth0.a@044b9
+            read = key.value
+            if key.tag in self.yaml_constructors:
+                read = self.construct_object(key, deep=True)
+            if read in keys:
+                raise ConstructorError(
+                    None,
+                    None,
+                    f"the key {read!r} equals an earlier key",
+                    key.start_mark,
+                )
+            keys.add(read)
+            # § end thwrdfth0.a
+        return node
 
 
 def _yaml_load(s: str, name: str | None):
@@ -92,12 +122,12 @@ def _yaml_load(s: str, name: str | None):
         # PyYAML names a stream in its messages, and quotes a text.
         stream = io.StringIO(s)
         stream.name = name
-    # § one yk3gh9k5v.a@6eb1e
+    # § one yk3gh9k5v.a@d2vkz
     try:
-        return safe_load(stream)
+        return yaml_load(stream, _YamlLoader)
     # PyYAML lets the last three out of the scalars it builds, such as 2020-13-45.
     except (YAMLError, ValueError, LookupError, AttributeError) as e:
-        # § ky5cfc0qb.b@27vhq
+        # § ky5cfc0qb.b@sw878
         raise ParseException(str(e)) from e
 
 
@@ -180,11 +210,11 @@ class Multi:
         self._relax(kwargs, "env")
         return self.dict(env_vars_parse(prefix, os.environ), **kwargs)
 
-    def dict(self, obj: dict[str, Any], **kwargs) -> "Multi":
+    def dict(self, obj: Mapping[Any, Any] | list[Any] | None, **kwargs) -> "Multi":
         _check_options(kwargs)
         if obj is None:
             obj = {}
-        # § one rmpjdhqng.a@xrbxg
+        # § one rmpjdhqng.a@b1ts6
         conf = utils._tree(obj)
         return self._next(conf, kwargs)
 
@@ -198,7 +228,7 @@ class Multi:
     ) -> "Multi":
         if loader == YAML:
             data = _yaml_load(s, name)
-            # § one je1f7z430@j6wx9
+            # § one je1f7z430@94x7w
             return self.dict({} if data is None else data, **kwargs)
 
         if loader == TOML:
@@ -213,23 +243,23 @@ class Multi:
     def url(
         self,
         uri: str,
-        timeout: int = 10,
+        timeout: float = 10,
         loader: str | int | None = None,
         **kwargs,
     ) -> "Multi":
         _check_options(kwargs)
         parsed = urlparse(uri)
-        # § chmvpwf6r@kxpzw
+        # § chmvpwf6r@zg4z9
         if parsed.scheme == "file" and parsed.query:
-            # § chmvpwf6r.d@rgsbv
+            # § chmvpwf6r.d@cfjcy
             raise ParseException("file URLs with a query string are not supported")
-        # § one j4t8kh8qb.c@5tsw3
+        # § one j4t8kh8qb.c@dr8bg
         loader = _loader_for(loader, parsed.path.rstrip("/"))
-        # § chmvpwf6r.b@b3tnp
-        # § one hj6ay6kah.a@ymnnk
+        # § chmvpwf6r.b@vh2qz
+        # § one hj6ay6kah.a@t7fec
         response = urlopen(
             uri,
-            # § one hj6ay6kah@4s9mv
+            # § one hj6ay6kah@62f43
             timeout=timeout,
         )
         with contextlib.closing(response) as fd:
@@ -254,7 +284,7 @@ class Multi:
             with open(path, "rb") as f:
                 data = f.read()
         except (OSError, ValueError) as e:
-            # § chmvpwf6r.c@xkagn
+            # § chmvpwf6r.c@gt591
             # No file has the name when it is too long, loops or holds a null byte.
             # A directory without access hides whether the file exists.
             absent = not (isinstance(e, PermissionError) or os.path.exists(path))
@@ -272,9 +302,9 @@ class Multi:
         return self.dict(cli_parse(argv), **kwargs)
 
     def on(self, clazz: type) -> Any:
-        # § one cd16kcq1b@c8w60, yd1z0yvs1.a@h2ysx
-        conf = utils._layer(copy.deepcopy(self.confs))
-        # § one rmpjdhqng@7gee6, v0hqntrnc@s6npx
+        # § one cd16kcq1b@7pbbn, yd1z0yvs1.a@90f3d
+        conf = utils._layer(utils._copied(self.confs))
+        # § one rmpjdhqng@7ws8k, v0hqntrnc@qy50x
         return _fill(
             conf,
             clazz,
@@ -291,7 +321,7 @@ def env(prefix: str, clazz: type, **kwargs) -> Any:
 
 
 # silcrow:technical
-def dict(obj: dict[str, Any], clazz: type, **kwargs) -> Any:
+def dict(obj: Mapping[Any, Any] | list[Any] | None, clazz: type, **kwargs) -> Any:
     return multi.dict(obj, **kwargs).on(clazz)
 
 
@@ -344,7 +374,7 @@ def dumps(instance: object, out: str | int):
     if fmt not in _OUT_FORMATS:
         raise ParseException(f"out format must be one of: {', '.join(_OUT_FORMATS)}")
     conf = utils.__generate(instance, "", fmt)
-    # § vec8s27q6@gg33t
+    # § vec8s27q6@kv3vr
     if fmt == "hocon":
         return utils.__to_hocon(conf)
     if fmt == "yaml":
